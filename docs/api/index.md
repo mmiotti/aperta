@@ -19,7 +19,7 @@ scaffold.
 | `network_processing` | Network helpers — sampled edge betweenness, node/edge attribute aggregation, feature snapping. |
 | `network_snap` | Snap-target resolution — `snap_to_network_nodes` (point-to-node match, optionally two-tier with a priority set), `insert_projected_nodes` (virtual-node insertion). |
 | `routing_prep` | Mode-aware graph preparation — `prepare_network`, `compute_snap_eligibility`, `PreparedGraph`. |
-| `geo_processing` | Geometry helpers — H3 grids, line bearings, KDTree-based buffer aggregations, raster sampling, Copernicus GLO-30 DEM download (`fetch_copernicus_dem` requires `aperta[topo]`). |
+| `geo_processing` | Geometry helpers — H3 grids, line bearings, KDTree-based buffer aggregations, grouping features into opportunities, raster sampling, Copernicus GLO-30 DEM download (`fetch_copernicus_dem` requires `aperta[topo]`). |
 | `geo_mapping` | Spatial-join wrappers between points, polygons, and filtered lines. |
 | `data_processing` | Tabular helpers — dedup indices after a spatial join, add straight-line distance, weighted mean per group. |
 | `visualization` | Plot helpers — choropleth panels, multi-panel comparisons, per-edge `LineCollection` rendering, styled colorbars. |

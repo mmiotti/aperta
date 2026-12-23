@@ -9,6 +9,26 @@ changes may occur in 0.x releases.
 
 _Nothing yet._
 
+## [0.4.5a0] — 2026-12-23
+
+### Added
+- `geo_processing.group_into_opportunities`: groups features (points, lines, polygons) into
+  opportunities, the units an accessibility measure counts, so that a sports center with ten
+  courts counts once. Roles, groups, kinds and site priorities come in as columns, so no OSM
+  tag semantics are built in. The docstring has the rules.
+
+### Fixed
+- `network_snap.insert_projected_nodes`: on a two-way way, the reverse edge that is split is
+  now the one along the same line (within the new keyword `twin_max_distance`, default 1 CRS
+  unit), not the one with the smallest key. Where several ways join two nodes (a road and its
+  footway, a divided road, a loop), a snapped point could leave along one way and arrive along
+  another: about 0.3 % of the buildings in a city bike network. Results there change.
+- `network_snap.split_two_way_edge_at_point`: the reverse direction is split where the new
+  node projects onto it, not where the point does (14 m apart near a bend in a test case).
+- `network_snap.insert_projected_nodes`: a point that projects within `node_spacing` of an
+  edge's end gets a virtual node if that end lies beyond `max_distance`. Before, a following
+  `snap_to_network_nodes` at the same distance found no node for it.
+
 ## [0.4.4a0] — 2026-11-20
 
 ### Fixed
@@ -726,7 +746,8 @@ Initial public release, alongside the toolkit-paper submission.
 - 13 test modules, ~320 test methods; CI on Python 3.11–3.13.
 - Sphinx documentation hosted on ReadTheDocs.
 
-[Unreleased]: https://github.com/mmiotti/aperta/compare/v0.4.4-alpha...HEAD
+[Unreleased]: https://github.com/mmiotti/aperta/compare/v0.4.5-alpha...HEAD
+[0.4.5a0]: https://github.com/mmiotti/aperta/compare/v0.4.4-alpha...v0.4.5-alpha
 [0.4.4a0]: https://github.com/mmiotti/aperta/compare/v0.4.3-alpha...v0.4.4-alpha
 [0.4.3a0]: https://github.com/mmiotti/aperta/compare/v0.4.2-alpha...v0.4.3-alpha
 [0.4.2a0]: https://github.com/mmiotti/aperta/compare/v0.4.1-alpha...v0.4.2-alpha

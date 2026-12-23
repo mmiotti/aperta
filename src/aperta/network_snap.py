@@ -36,6 +36,7 @@ Priority sets are typically derived from edge tags via the local
 flag-attribute names) as plain arguments.
 """
 
+import logging
 from collections import namedtuple
 from typing import Callable, Iterable, Literal
 
@@ -275,18 +276,18 @@ def split_two_way_edge_at_point(
     for a genuinely one-way road with no reverse edge to also split).
 
     The two directional edges are typically near-mirror geometries of one
-    another, but not required to be exact mirrors — each direction's
-    projection is computed independently against its own geometry. If they
-    disagree noticeably on where the projection lands, the new node sits at
-    the FORWARD direction's projection (the reverse direction's split still
-    uses its own projection along its own geometry, so the two children
-    summing to the parent's length is preserved on each direction
-    separately).
+    another, but not required to be exact mirrors. The new node sits at the
+    point's projection onto the FORWARD geometry; the reverse direction is
+    split where that node projects onto the reverse geometry (not where the
+    point does, which near a bend can be another stretch). So both
+    directions are split at the node, and each child pair stays as close as
+    the parents; each direction's children sum to its parent's length.
 
     Args:
         graph: `nx.MultiDiGraph` (the typical OSMnx graph type).
         u, v: endpoints of the forward edge. The reverse edge is queried as
-            `(v, u, k_reverse)`.
+            `(v, u, k_reverse)`. For a loop (`u == v`), `k_reverse` is the loop's
+            other direction, a different key.
         point: snap-target point, used as the projection target on both
             geometries. The forward direction's projection determines the
             new node's `(x, y)`.
@@ -319,6 +320,11 @@ def split_two_way_edge_at_point(
             f"Reverse edge ({v!r}, {u!r}, {k_reverse!r}) not in graph. "
             f"If this road is genuinely one-way, use `split_edge_at_point` instead."
         )
+    if u == v and k_forward == k_reverse:
+        raise ValueError(
+            f"Loop edge ({u!r}, {v!r}, {k_forward!r}) is not its own reverse: pass the "
+            f"loop's other direction as `k_reverse`, or use `split_edge_at_point`."
+        )
 
     forward_data = graph.edges[u, v, k_forward]
     reverse_data = graph.edges[v, u, k_reverse]
@@ -334,7 +340,9 @@ def split_two_way_edge_at_point(
     if not isinstance(point, Point):
         point = Point(point[0], point[1])
     proj_fwd = forward_geom.project(point)
-    proj_rev = reverse_geom.project(point)
+    # New node location: forward direction's projection; the reverse is split where it lies.
+    proj_point = forward_geom.interpolate(proj_fwd)
+    proj_rev = reverse_geom.project(proj_point)
     if proj_fwd <= 0.0 or proj_fwd >= forward_geom.length:
         raise ValueError(
             f"Projection of point ({point.x}, {point.y}) onto forward edge falls "
@@ -349,9 +357,6 @@ def split_two_way_edge_at_point(
             f"edge_length={reverse_geom.length:.4f}). Snap to the nearest endpoint "
             f"node instead."
         )
-
-    # New node location: forward direction's projection.
-    proj_point = forward_geom.interpolate(proj_fwd)
 
     if new_node_id is None:
         int_ids = [n for n in graph.nodes if isinstance(n, (int, np.integer))]
@@ -737,27 +742,64 @@ def _find_nearest_edge(
     return edge_keys[best_idx], edge_geoms[best_idx], best_dist
 
 
-def _find_reverse_edge_key(graph: nx.Graph, u, v):
-    """For an OSMnx-style MultiDiGraph, find a `k_reverse` such that
-    `(v, u, k_reverse)` exists. Returns the smallest such key (typically 0),
-    or None if no reverse edge exists. Simple/undirected graphs always return
-    None — they don't have a distinct reverse direction.
+# Default `twin_max_distance` of `insert_projected_nodes`. A reverse edge is the twin of an edge
+# (the other direction of the same two-way way) if its geometry lies within this distance (CRS
+# units; Hausdorff) of the edge's, at any length: the
+# two directions are the same line, up to the simplification of each direction's geometry (in
+# the atlas 0.5 m each). On consolidated OSM networks (Zurich bike, Bern car and walk), the
+# nearest reverse edge lay on top (>99.9 %), within 0.5 m, or 2 m and more away: dual
+# carriageways and parallel ways, up to 14 m apart on edges of several km. A split's children
+# stay within the distance, also over several calls.
+_TWIN_MAX_DISTANCE = 1.0
 
-    **Self-loops** (`u == v`) return None: a loop edge IS its own reverse
-    in the adjacency-dict sense, so `split_two_way_edge_at_point` would
-    try to split the same edge twice and corrupt the graph. Snap falls
-    back to single-direction split for self-loops.
+
+def _nearest_reverse_edge(graph: nx.Graph, u, v, k, geometry: LineString) -> tuple:
+    """For an OSMnx-style MultiDiGraph, `(key, distance)` of the reverse edge `(v, u, key)`
+    whose geometry lies nearest to `geometry`, the geometry of edge `(u, v, k)` (Hausdorff
+    distance); `(None, inf)` if there is none. Simple/undirected graphs always give
+    `(None, inf)`: they don't have a distinct reverse direction.
+
+    Between the same two nodes there may be several ways (a road and a separately mapped
+    footway, the two branches of a loop), each with its own pair of directed edges, so the
+    key alone doesn't identify the twin: the caller takes the nearest candidate as the twin if
+    it lies within the twin distance. For a self-loop (`u == v`), the candidates are the other
+    loop edges at `u`: a two-way loop has two, one per direction.
     """
-    if not (graph.is_multigraph() and graph.is_directed()):
-        return None
-    if u == v:
-        return None
-    if not graph.has_edge(v, u):
-        return None
-    keys = list(graph.succ[v][u].keys())
-    if not keys:
-        return None
-    return min(keys)
+    best_key, best_distance = None, float("inf")
+    if not (graph.is_multigraph() and graph.is_directed()) or not graph.has_edge(v, u):
+        return best_key, best_distance
+    for k_reverse, data in graph.succ[v][u].items():
+        reverse_geom = data.get("geometry")
+        if (u == v and k_reverse == k) or not isinstance(reverse_geom, LineString):
+            continue
+        distance = geometry.hausdorff_distance(reverse_geom)
+        if distance < best_distance:
+            best_key, best_distance = k_reverse, distance
+    return best_key, best_distance
+
+
+def _end_serves(
+    geometry: LineString,
+    projection: float,
+    node_spacing: float,
+    point: Point,
+    max_distance: float | None,
+) -> bool:
+    """Whether an end of an edge (`geometry`) serves `point` instead of a new node at its
+    projection (`projection` along the line): the projection lies within `node_spacing` of the
+    end, along the line, and the end within `max_distance` of the point, so that the point has
+    a node within snap distance; or the projection lies on the end itself, where the line can't
+    be split (a reverse twin's geometry may end a little short of its node)."""
+    for along, end in (
+        (projection, geometry.coords[0]),
+        (geometry.length - projection, geometry.coords[-1]),
+    ):
+        if along <= 0.0 or (
+            along <= node_spacing
+            and (max_distance is None or point.distance(Point(end)) <= max_distance)
+        ):
+            return True
+    return False
 
 
 def insert_projected_nodes(
@@ -770,6 +812,7 @@ def insert_projected_nodes(
     eligible_node_flag: str | None = None,
     cost_excluded_flag: str | None = None,
     edge_filter: Iterable[str] | Callable[[dict], bool] | None = None,
+    twin_max_distance: float = _TWIN_MAX_DISTANCE,
     verbose: bool = False,
 ) -> None:
     """Enrich `graph` with virtual nodes so every point in `points` has a
@@ -780,10 +823,18 @@ def insert_projected_nodes(
     within `max_distance`. Project the point onto that edge:
 
     - If the projection lands within `node_spacing` of either endpoint
-      of the edge, do NOTHING — the endpoint will serve as the snap
-      target when `snap_to_network_nodes` runs on the enriched graph.
+      of the edge, and that endpoint lies within `max_distance` of the
+      point, do NOTHING — the endpoint will serve as the snap target when
+      `snap_to_network_nodes` runs on the enriched graph within the same
+      distance.
     - Otherwise, insert a virtual node at the projection and split the
-      edge. The new node carries `is_virtual=1`. Child edges inherit
+      edge, and on a two-way way also its reverse twin through the same
+      node (in a MultiDiGraph; the twin is the reverse edge along the same
+      line, within `twin_max_distance`, so parallel ways between the same two
+      nodes and two-way loops are split consistently). A one-way edge is split
+      in its direction only; the log counts the edges split in one direction
+      only although a reverse edge between the same nodes lay within twice
+      `twin_max_distance`. The new node carries `is_virtual=1`. Child edges inherit
       the parent's attributes (including `highway`, so a virtual on a
       `primary` road shows up as priority for downstream tools that
       derive priority-node sets from edge tags).
@@ -841,7 +892,8 @@ def insert_projected_nodes(
             `None` = unbounded.
         node_spacing: minimum spacing between an insertion and an
             existing endpoint of the chosen edge. If the projection
-            lands within this radius of either endpoint, no insertion
+            lands within this radius of either endpoint, and that
+            endpoint lies within `max_distance` of the point, no insertion
             happens (the endpoint will serve). Default 50.0.
         eligible_node_ids: restrict candidate edges to those with both
             endpoints in this set. `None` (default) allows all nodes.
@@ -858,6 +910,13 @@ def insert_projected_nodes(
             `{'primary', 'secondary', 'tertiary'}` to only densify
             main roads); a `Callable[[dict], bool]` is an arbitrary
             predicate on edge data.
+        twin_max_distance: how far apart (Hausdorff distance, CRS units)
+            the two directions of a two-way way may lie and still be split
+            together. Default 1.0: 1 m in a metric CRS, enough for the
+            separate simplification of each direction's geometry in OSMnx
+            networks, while parallel ways between the same nodes (a road and
+            its footway, a divided road) usually lie further apart. Raise it
+            for a CRS in feet or for coarser simplification.
         verbose: if True, print one summary line with insertion / skip /
             no-match counts. Useful on large networks for sanity-checking
             that the filter and radius parameters are tuned reasonably.
@@ -950,6 +1009,7 @@ def insert_projected_nodes(
     n_inserted = 0
     n_endpoint_skip = 0
     n_no_match = 0
+    n_near_twin = 0  # split one way although a reverse edge lay within 2 × twin_max_distance
 
     for pt_id in points.index:
         pt_geom = points.loc[pt_id].geometry
@@ -967,29 +1027,30 @@ def insert_projected_nodes(
         if edge_key in freshly_split:
             edge_key, edge_geom, _ = _walk_lineage(edge_key, edge_geom, point)
 
-        # Pre-compute reverse edge for two-way handling.
+        # Per-edge endpoint check: if the projection is within node_spacing
+        # of an endpoint that lies within max_distance of the point, do
+        # nothing — the existing endpoint will serve as the snap target
+        # downstream. This is what enforces "one node per ~node_spacing along
+        # each edge". An endpoint beyond max_distance wouldn't serve: the point
+        # would have no node within snap distance. The forward check comes
+        # first, so a skipped point doesn't pay for the twin search.
+        proj_fwd = edge_geom.project(point)
+        near_endpoint = _end_serves(edge_geom, proj_fwd, node_spacing, point, max_distance)
+
+        # The reverse twin for two-way handling, checked where the new node would be.
         k_rev = None
         rev_geom: LineString | None = None
-        if len(edge_key) == 3:
-            u_pre, v_pre, _ = edge_key
-            k_rev_candidate = _find_reverse_edge_key(graph, u_pre, v_pre)
-            if k_rev_candidate is not None:
-                rev_geom_candidate = graph.edges[v_pre, u_pre, k_rev_candidate].get("geometry")
-                if isinstance(rev_geom_candidate, LineString):
-                    k_rev = k_rev_candidate
-                    rev_geom = rev_geom_candidate
-
-        # Per-edge endpoint check: if the projection is within node_spacing
-        # of either endpoint, do nothing — the existing endpoint will serve
-        # as the snap target downstream. This is what enforces "one node
-        # per ~node_spacing along each edge".
-        proj_fwd = edge_geom.project(point)
-        edge_len = edge_geom.length
-        near_endpoint = proj_fwd <= node_spacing or proj_fwd >= edge_len - node_spacing
-        if not near_endpoint and rev_geom is not None:
-            proj_rev = rev_geom.project(point)
-            if proj_rev <= node_spacing or proj_rev >= rev_geom.length - node_spacing:
-                near_endpoint = True
+        near_twin = False
+        if not near_endpoint and len(edge_key) == 3:
+            u_pre, v_pre, k_pre = edge_key
+            k_rev, d_rev = _nearest_reverse_edge(graph, u_pre, v_pre, k_pre, edge_geom)
+            if d_rev > twin_max_distance:
+                k_rev, near_twin = None, d_rev <= 2 * twin_max_distance
+            if k_rev is not None:
+                rev_geom = graph.edges[v_pre, u_pre, k_rev]["geometry"]
+                proj_rev = rev_geom.project(edge_geom.interpolate(proj_fwd))
+                if _end_serves(rev_geom, proj_rev, node_spacing, point, max_distance):
+                    near_endpoint = True
         if near_endpoint:
             n_endpoint_skip += 1
             continue
@@ -1033,6 +1094,7 @@ def insert_projected_nodes(
                     new_node_id=next_node_id,
                     extra_node_attrs={"is_virtual": 1},
                 )
+                n_near_twin += near_twin
                 new_node = result_single.new_node_id
                 c1, c2 = result_single.child1, result_single.child2
                 child_lineage[edge_key] = [
@@ -1065,6 +1127,14 @@ def insert_projected_nodes(
         eligible_node_set.add(new_node)
         n_inserted += 1
 
+    if n_near_twin:
+        logging.info(
+            f"insert_projected_nodes: {n_near_twin:,} edge{'s' if n_near_twin > 1 else ''} "
+            f"split in one direction only although a reverse edge between the same nodes lay "
+            f"within {2 * twin_max_distance:g} CRS units (twice `twin_max_distance`): parallel "
+            f"ways, or the two directions of one way lying further apart than "
+            f"`twin_max_distance` (then raise it)."
+        )
     if verbose:
         print(
             f"  insert_projected_nodes: inserted={n_inserted:,}  "

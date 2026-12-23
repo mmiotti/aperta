@@ -75,3 +75,6 @@ cache/
 # primitives kept locally but not part of the published library.
 _experimental/
 **/_experimental/
+
+# Agent instructions: personal, per machine (project-wide ones are in AGENTS.md)
+CLAUDE.local.md

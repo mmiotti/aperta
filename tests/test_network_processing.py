@@ -1387,6 +1387,20 @@ class SplitTwoWayEdgeAtPointTestCase(unittest.TestCase):
                 new_node_id=1,
             )
 
+    def test_loop_edge_as_its_own_reverse_raises(self):
+        """A loop edge can't be split as its own reverse (that would split it twice)."""
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_edge(
+            1,
+            1,
+            key=0,
+            length=80.0,
+            geometry=LineString([(0, 0), (0, 20), (-20, 20), (-20, 0), (0, 0)]),
+        )
+        with self.assertRaises(ValueError):
+            split_two_way_edge_at_point(g, 1, 1, point=(-10.0, 22.0), k_forward=0, k_reverse=0)
+
 
 class InsertProjectedNodesTestCase(unittest.TestCase):
     """`insert_projected_nodes` enriches the graph with virtual nodes so a
@@ -1478,6 +1492,51 @@ class InsertProjectedNodesTestCase(unittest.TestCase):
         # Parent edges intact.
         self.assertTrue(g.has_edge(1, 2, 0))
         self.assertTrue(g.has_edge(2, 1, 0))
+
+    def test_inserts_near_endpoint_beyond_max_distance(self):
+        """A projection within `node_spacing` of an endpoint that lies beyond `max_distance`
+        of the point gets a node: that endpoint wouldn't serve, and the point would have no
+        node within snap distance. With the endpoint within `max_distance`, it serves."""
+        points = self._points([(5.0, 9.0)], ["p"])  # 9 from the edge, 10.3 from node 1
+        for max_distance, n_new, dist in ((10.0, 1, 9.0), (11.0, 0, float(np.hypot(5, 9)))):
+            with self.subTest(max_distance=max_distance):
+                g = self._toy_graph()
+                n_before = g.number_of_nodes()
+                insert_projected_nodes(points, g, max_distance=max_distance, node_spacing=10.0)
+                self.assertEqual(g.number_of_nodes(), n_before + n_new)
+                ids, dists = snap_to_network_nodes(points, g, max_distance=max_distance)
+                self.assertTrue(ids.notna().all())
+                self.assertAlmostEqual(dists["p"], dist)
+
+    def test_skips_projection_on_reverse_twin_end(self):
+        """A reverse twin's geometry may end a little short of its node, so a point's
+        projection can land on that end, where the twin can't be split: the point is skipped,
+        without an error, even where the end lies beyond `max_distance`."""
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=20.0, y=0.0)
+        g.add_edge(
+            1,
+            2,
+            key=0,
+            highway="residential",
+            length=20.0,
+            geometry=LineString([(0.0, 0.0), (20.0, 0.0)]),
+        )
+        g.add_edge(
+            2,
+            1,
+            key=0,
+            highway="residential",
+            length=19.98,
+            geometry=LineString([(20.0, 0.0), (0.02, 0.0)]),
+        )
+        n_before = g.number_of_nodes()
+        # 5 from the forward line, 0.01 along it; both lines' ends near node 1 lie 5.00001
+        # away, beyond max_distance, and the projection onto the reverse line is its end.
+        points = self._points([(0.01, 5.0)], ["p"])
+        insert_projected_nodes(points, g, max_distance=5.000005, node_spacing=2.0)
+        self.assertEqual(g.number_of_nodes(), n_before)
 
     def test_no_insertion_beyond_max_radius(self):
         """Points farther than `max_distance` from every edge contribute no
@@ -1644,8 +1703,8 @@ class InsertProjectedNodesTestCase(unittest.TestCase):
         self.assertFalse(g.has_edge(new, 1))
 
     def test_self_loop_edge_handles_single_direction_split(self):
-        """A self-loop (`u == v`) — `_find_reverse_edge_key` returns None
-        and insertion uses single-direction split."""
+        """A self-loop (`u == v`) with one direction only — no reverse twin,
+        so insertion uses single-direction split."""
         g = nx.MultiDiGraph()
         g.add_node(1, x=0.0, y=0.0)
         g.add_node(2, x=100.0, y=0.0)
@@ -1677,6 +1736,209 @@ class InsertProjectedNodesTestCase(unittest.TestCase):
         )
         # Insertion happened — graph mutated.
         self.assertEqual(g.number_of_nodes(), n_before + 1)
+
+    @staticmethod
+    def _lengths_at(g: nx.MultiDiGraph, node) -> dict:
+        """{neighbour: (sorted outgoing lengths, sorted incoming lengths)} at `node`."""
+        out: dict = {}
+        for _, x, d in g.out_edges(node, data=True):
+            out.setdefault(x, ([], []))[0].append(round(d["length"], 6))
+        for x, _, d in g.in_edges(node, data=True):
+            out.setdefault(x, ([], []))[1].append(round(d["length"], 6))
+        return {x: (sorted(a), sorted(b)) for x, (a, b) in out.items()}
+
+    def test_parallel_ways_split_with_their_own_twin(self):
+        """Regression: two two-way ways between the same nodes (a straight road and a
+        detour). The point lies on the road; the road's reverse has the higher key, so
+        picking the smallest reverse key would pair the road with the detour."""
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=100.0, y=0.0)
+        detour = LineString([(0, 0), (50, 40), (100, 0)])
+        road = LineString([(0, 0), (100, 0)])
+        g.add_edge(1, 2, key=0, length=detour.length, geometry=detour)
+        g.add_edge(1, 2, key=1, length=100.0, geometry=road)
+        g.add_edge(2, 1, key=0, length=detour.length, geometry=detour.reverse())
+        g.add_edge(2, 1, key=1, length=100.0, geometry=road.reverse())
+        insert_projected_nodes(
+            self._points([(50.0, 3.0)], ["p"]), g, max_distance=10.0, node_spacing=5.0
+        )
+        (new,) = [n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1]
+        # Both directions through the new node run along the road, 50 m each way.
+        self.assertEqual(self._lengths_at(g, new), {1: ([50.0], [50.0]), 2: ([50.0], [50.0])})
+        # The detour is untouched in both directions.
+        self.assertTrue(g.edges[1, 2, 0]["geometry"].equals(detour))
+        self.assertTrue(g.edges[2, 1, 0]["geometry"].equals(detour))
+
+    def test_two_way_loop_split_in_both_directions(self):
+        """Regression: a two-way loop (two loop edges at node 1, one per direction) gets
+        the new node in both directions, so it can be left and reached both ways round."""
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=100.0, y=0.0)
+        ring = LineString([(0, 0), (0, 20), (-20, 20), (-20, 0), (0, 0)])
+        g.add_edge(1, 1, key=0, length=80.0, geometry=ring)
+        g.add_edge(1, 1, key=1, length=80.0, geometry=ring.reverse())
+        g.add_edge(1, 2, key=0, length=100.0, geometry=LineString([(0, 0), (100, 0)]))
+        g.add_edge(2, 1, key=0, length=100.0, geometry=LineString([(100, 0), (0, 0)]))
+        insert_projected_nodes(
+            self._points([(-10.0, 22.0)], ["p"]), g, max_distance=10.0, node_spacing=5.0
+        )
+        (new,) = [n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1]
+        # 30 m one way round, 50 m the other, in both directions; no loop edge left at 1.
+        self.assertEqual(self._lengths_at(g, new), {1: ([30.0, 50.0], [30.0, 50.0])})
+        self.assertFalse(g.has_edge(1, 1))
+
+    def test_one_way_edge_with_parallel_way_split_alone(self):
+        """Regression: a one-way road next to a two-way footway between the same nodes.
+        The footway's reverse is no twin of the road, so only the road is split."""
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=100.0, y=0.0)
+        footway = LineString([(0, 0), (10, 5), (90, 5), (100, 0)])
+        g.add_edge(1, 2, key=0, length=100.0, geometry=LineString([(0, 0), (100, 0)]))
+        g.add_edge(1, 2, key=1, length=footway.length, geometry=footway)
+        g.add_edge(2, 1, key=0, length=footway.length, geometry=footway.reverse())
+        insert_projected_nodes(
+            self._points([(50.0, -2.0)], ["p"]), g, max_distance=10.0, node_spacing=5.0
+        )
+        (new,) = [n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1]
+        self.assertEqual(self._lengths_at(g, new), {1: ([], [50.0]), 2: ([50.0], [])})
+        self.assertTrue(g.edges[1, 2, 1]["geometry"].equals(footway))
+        self.assertTrue(g.edges[2, 1, 0]["geometry"].equals(footway))
+
+    def test_split_children_keep_their_twins(self):
+        """Regression: a two-way way whose reverse runs 0.8 m off (twins: within 1 m) is
+        split at x = 60, then a second point lands on the 60 m child. The children of a
+        split stay as close as their parents, so the second split goes through both
+        directions too.
+
+            1 ---- v1 ------------------- 2      forward along y = 0
+              \\_____/‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾\\     reverse along y = 0.8 from x = 50 to 150
+        """
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=200.0, y=0.0)
+        forward = LineString([(0, 0), (200, 0)])
+        reverse = LineString([(200, 0), (150, 0.8), (50, 0.8), (0, 0)])
+        g.add_edge(1, 2, key=0, length=forward.length, geometry=forward)
+        g.add_edge(2, 1, key=0, length=reverse.length, geometry=reverse)
+        insert_projected_nodes(
+            self._points([(60.0, -3.0), (30.0, -3.0)], ["p1", "p2"]),
+            g,
+            max_distance=10.0,
+            node_spacing=5.0,
+        )
+        v1, v2 = sorted(n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1)
+        # v2 lies between 1 and v1 in both directions; no edge bypasses it.
+        self.assertEqual(set(g.successors(v2)), {1, v1})
+        self.assertEqual(set(g.predecessors(v2)), {1, v1})
+        self.assertFalse(g.has_edge(1, v1))
+        self.assertFalse(g.has_edge(v1, 1))
+
+    def test_split_children_keep_their_twins_across_calls(self):
+        """The same way as above, split by two calls (as when points of different kinds are
+        inserted one after the other): the second split goes through both directions too."""
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=200.0, y=0.0)
+        forward = LineString([(0, 0), (200, 0)])
+        reverse = LineString([(200, 0), (150, 0.8), (50, 0.8), (0, 0)])
+        g.add_edge(1, 2, key=0, length=forward.length, geometry=forward)
+        g.add_edge(2, 1, key=0, length=reverse.length, geometry=reverse)
+        for xy, name in (((60.0, -3.0), "p1"), ((30.0, -3.0), "p2")):
+            insert_projected_nodes(
+                self._points([xy], [name]), g, max_distance=10.0, node_spacing=5.0
+            )
+        v1, v2 = sorted(n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1)
+        self.assertEqual(set(g.successors(v2)), {1, v1})
+        self.assertEqual(set(g.predecessors(v2)), {1, v1})
+
+    def test_two_way_split_at_a_bend_keeps_both_directions_at_the_node(self):
+        """Regression: an L-shaped two-way way whose reverse runs 0.8 m inside the corner. A
+        point p1 (90, 10.4) near the corner lies 9.6 m from the reverse's horizontal leg and
+        10 m from the forward's vertical one, so the two directions' own projections are
+        14 m apart. Both directions are split where the node is (at most the directions'
+        0.8 m apart), and a second point p2 on the horizontal leg splits both directions too.
+
+                               2 (100, 100)
+                p1 (90, 10.4)  |
+            1 -----------------+ (100, 0)      reverse 0.8 m above the horizontal leg
+                 p2 (40, -3)
+        """
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=100.0, y=100.0)
+        forward = LineString([(0, 0), (100, 0), (100, 100)])
+        reverse = LineString([(100, 100), (100, 0.8), (0, 0.8), (0, 0)])
+        g.add_edge(1, 2, key=0, length=forward.length, geometry=forward)
+        g.add_edge(2, 1, key=0, length=reverse.length, geometry=reverse)
+        insert_projected_nodes(
+            self._points([(90.0, 10.4), (40.0, -3.0)], ["p1", "p2"]),
+            g,
+            max_distance=20.0,
+            node_spacing=5.0,
+        )
+        v1, v2 = sorted(n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1)
+        at_v1 = Point(g.nodes[v1]["x"], g.nodes[v1]["y"])
+        for _, _, d in g.out_edges(v1, data=True):
+            self.assertLessEqual(Point(d["geometry"].coords[0]).distance(at_v1), 0.8 + 1e-9)
+        for _, _, d in g.in_edges(v1, data=True):
+            self.assertLessEqual(Point(d["geometry"].coords[-1]).distance(at_v1), 0.8 + 1e-9)
+        self.assertEqual(set(g.successors(v2)), {1, v1})
+        self.assertEqual(set(g.predecessors(v2)), {1, v1})
+
+    def test_long_one_way_edge_beside_a_parallel_way_split_alone(self):
+        """Regression: a 1 km one-way road with a two-way footway 4 m beside it between the
+        same nodes: beyond the twin distance of 1 m, although only 0.4 % of the length. The
+        footway is another line, so only the road is split; no link between road and footway
+        appears mid-block."""
+        g = nx.MultiDiGraph()
+        g.add_node(1, x=0.0, y=0.0)
+        g.add_node(2, x=1000.0, y=0.0)
+        footway = LineString([(0, 0), (20, 4), (980, 4), (1000, 0)])
+        g.add_edge(1, 2, key=0, length=1000.0, geometry=LineString([(0, 0), (1000, 0)]))
+        g.add_edge(1, 2, key=1, length=footway.length, geometry=footway)
+        g.add_edge(2, 1, key=0, length=footway.length, geometry=footway.reverse())
+        insert_projected_nodes(
+            self._points([(500.0, -2.0)], ["p"]), g, max_distance=10.0, node_spacing=5.0
+        )
+        (new,) = [n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1]
+        self.assertEqual(self._lengths_at(g, new), {1: ([], [500.0]), 2: ([500.0], [])})
+        self.assertTrue(g.edges[2, 1, 0]["geometry"].equals(footway.reverse()))
+
+    def test_twin_max_distance_sets_how_far_apart_the_directions_may_lie(self):
+        """A two-way way whose reverse runs 1.5 m off the forward geometry. With the default
+        twin distance (1 CRS unit) the reverse is no twin: the forward edge is split alone, and
+        the log counts the edge as split one way although a reverse edge lay close by. With
+        `twin_max_distance=2`, both directions are split.
+
+            1 ------------- v ------------- 2      forward along y = 0, point at (100, -3)
+              \\____/‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾\\____/      reverse along y = 1.5 from x = 50 to 150
+        """
+
+        def graph() -> nx.MultiDiGraph:
+            g = nx.MultiDiGraph()
+            g.add_node(1, x=0.0, y=0.0)
+            g.add_node(2, x=200.0, y=0.0)
+            forward = LineString([(0, 0), (200, 0)])
+            reverse = LineString([(200, 0), (150, 1.5), (50, 1.5), (0, 0)])
+            g.add_edge(1, 2, key=0, length=forward.length, geometry=forward)
+            g.add_edge(2, 1, key=0, length=reverse.length, geometry=reverse)
+            return g
+
+        points = self._points([(100.0, -3.0)], ["p"])
+        g = graph()
+        with self.assertLogs(level="INFO") as logs:
+            insert_projected_nodes(points, g, max_distance=10.0, node_spacing=5.0)
+        (v,) = [n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1]
+        self.assertEqual((set(g.successors(v)), set(g.predecessors(v))), ({2}, {1}))
+        self.assertTrue(any("1 edge split in one direction only" in m for m in logs.output))
+
+        g = graph()
+        insert_projected_nodes(points, g, max_distance=10.0, node_spacing=5.0, twin_max_distance=2)
+        (v,) = [n for n, d in g.nodes(data=True) if d.get("is_virtual") == 1]
+        self.assertEqual((set(g.successors(v)), set(g.predecessors(v))), ({1, 2}, {1, 2}))
 
     def test_near_endpoint_two_way_asymmetric_geometry(self):
         """Regression: real-world OSMnx-consolidated graphs sometimes have

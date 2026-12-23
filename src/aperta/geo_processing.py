@@ -1,6 +1,6 @@
 """Geometric and raster-sampling utilities used across aperta.
 
-Four broad concerns:
+Five broad concerns:
 
 1. **Geometric helpers** — building hectare / H3 grids, generating point or
    polygon geometries from coordinate data, projecting between coordinate
@@ -20,6 +20,10 @@ Four broad concerns:
    optionally reprojects Copernicus GLO-30 DEM tiles for a given polygon.
    Requires the optional `topo` extras (`rasterio`, `requests`).
 
+5. **Grouping** — `group_into_opportunities` turns features (points, lines,
+   polygons) into opportunities by containment and distance: duplicates merge,
+   subdivisions join their site, the rest cluster.
+
 For purely tabular helpers (column transforms, aggregation rules, metric
 discovery), see `data_processing`.
 """
@@ -33,6 +37,7 @@ import pandas as pd
 import shapely
 
 from aperta import NOTE
+from aperta.errors import DataError
 
 
 def _line_segments(line) -> np.ndarray | None:
@@ -354,6 +359,198 @@ def cross_sum_within_radius(
     if return_density:
         agg = agg / (np.pi * radius**2)
     return pd.Series(agg, index=targets.index, name=name)
+
+
+def _pick_lowest(i: np.ndarray, j: np.ndarray, rank: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """From pairs `(i, j)`, for each distinct `i` the `j` of lowest `rank` (ties: lowest `j`)."""
+    order = np.lexsort((j, rank, i))
+    i, j = i[order], j[order]
+    first = np.unique(i, return_index=True)[1]
+    return i[first], j[first]
+
+
+def _components(a: np.ndarray, b: np.ndarray, m: int) -> np.ndarray:
+    """Connected-component labels (0, 1, ...) of `m` nodes linked by the pairs `(a, b)`."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    graph = coo_matrix((np.ones(len(a)), (a, b)), shape=(m, m))
+    return connected_components(graph, directed=False)[1]
+
+
+def group_into_opportunities(
+    features: gpd.GeoDataFrame, distance: float = 50.0
+) -> tuple[gpd.GeoDataFrame, pd.Series]:
+    """Group features (points, lines, polygons) into opportunities by containment and distance.
+
+    Features become opportunities in three steps. A feature inside a polygon of the same kind
+    and group merges into it. A subdivision inside a site of its own group joins that site;
+    inside a site of another group, or of none, all subdivisions of one group form one
+    opportunity per site. The remaining subdivisions of a group are clustered: subdivisions
+    within `distance` of each other form one opportunity. Every standalone feature and every
+    site with a group is one opportunity; a site without a group is none.
+
+    Roles, groups, kinds and priorities are the caller's: the function gives them no meaning
+    beyond these rules (for OpenStreetMap, all four follow from a feature's tag). Details:
+
+    - A feature's point lies on the feature itself, unlike a centroid: for a line (also a
+      multi-line, measured along all its parts) the point halfway along it, for any other
+      geometry its representative point (`representative_point()`).
+    - "Inside" means that the feature's point lies within the polygon or on its outline
+      (in OpenStreetMap, a node is often a vertex of its building or site outline). Where sites
+      overlap, a subdivision belongs to the site with the lowest `priority` value (ties: the
+      site listed first; a missing priority ranks last).
+    - Same-kind nesting merges a feature into the largest polygon of its kind and group around
+      it; the largest polygon of a merged set then stands for the set in the later steps.
+    - Clusters are single-linkage: chains of subdivisions, each within `distance` of the next,
+      measured between geometries (touching geometries are 0 apart). All kinds of a group
+      cluster together; a subdivision without neighbors is a cluster of one.
+    - Location: a standalone feature or a site is at its point; a hosted set or a cluster at
+      the mean of its subdivisions' points (a duplicate merged into a subdivision does not
+      count again).
+
+    Args:
+        features: GeoDataFrame in a metric CRS, indexed by unique feature ids, with columns
+            - `group`: the category the feature counts for. Empty (missing or `""`) only for
+              a site that is not itself an opportunity, such as school grounds.
+            - `kind`: what the feature is, for same-kind nesting (e.g. its OSM tag). All
+              features of one kind share their role; a kind may count for several groups.
+            - `role`: `"site"` (a polygon that can contain subdivisions, such as a sports
+              center or a park), `"subdivision"` (part of a larger facility, such as a court)
+              or `"standalone"` (a destination of its own, such as a shop).
+            - `priority`: for sites, a rank where sites overlap (lower wins); ignored for
+              other roles.
+        distance: cluster distance in CRS units.
+
+    Returns:
+        `(opportunities, membership)`:
+            - `opportunities`: GeoDataFrame indexed by `opportunity_id` (0, 1, ... in the
+              order of each opportunity's first feature), with `group`, `type`
+              (`"standalone"`, `"site"`, `"hosted"` or `"cluster"`), `site` (the feature id of
+              the site, for types site and hosted; missing otherwise) and the location point
+              as geometry.
+            - `membership`: each feature's `opportunity_id` (nullable integers, indexed like
+              `features`); missing for a site without a group.
+
+    Raises:
+        DataError: duplicate feature ids, an unknown role, a missing kind, a feature without
+            a group that is not a site, a kind with several roles, or a missing or empty
+            geometry.
+    """
+    n = len(features)
+    pos = np.arange(n)
+    roles = ("site", "subdivision", "standalone")
+    role = features["role"].to_numpy()
+    group = features["group"].mask(features["group"] == "")  # "" counts as no group
+    if not features.index.is_unique:
+        raise DataError("Feature ids (the index of `features`) must be unique.")
+    if not np.isin(role, roles).all():
+        raise DataError(f"`role` must be one of {roles}; got {set(role) - set(roles)}.")
+    if features["kind"].isna().any():
+        raise DataError("Every feature needs a `kind`.")
+    if (group.isna().to_numpy() & (role != "site")).any():
+        raise DataError("Only sites may lack a `group`.")
+    if (pd.Series(role).groupby(features["kind"].to_numpy()).nunique() > 1).any():
+        raise DataError("All features of one `kind` must share their `role`.")
+    if (features.geometry.isna() | features.geometry.is_empty).any():
+        raise DataError("Every feature needs a geometry (none missing or empty).")
+    group_code = pd.factorize(group)[0]  # -1: no group
+    kind_code = pd.factorize(features["kind"])[0]
+    priority = features["priority"].to_numpy(dtype=float, na_value=np.nan)
+    area = features.geometry.area.to_numpy()
+    # Each feature's point: halfway along a line (a line's representative point is a vertex,
+    # for a straight line one of its ends), else the representative point.
+    point = features.geometry.representative_point().to_numpy()
+    line = features.geom_type.isin(["LineString", "LinearRing", "MultiLineString"]).to_numpy()
+    point[line] = shapely.line_interpolate_point(
+        features.geometry.to_numpy()[line], 0.5, normalized=True
+    )
+    points = gpd.GeoDataFrame(geometry=point, crs=features.crs)
+    polygons = gpd.GeoDataFrame(
+        geometry=features.geometry.to_numpy()[area > 0], index=pos[area > 0], crs=features.crs
+    )
+
+    # Containment: all pairs (feature i, polygon j) with i's point inside j or on its outline,
+    # i != j.
+    hit = gpd.sjoin(points, polygons, predicate="covered_by")
+    i, j = hit.index.to_numpy(), hit["index_right"].to_numpy()
+    i, j = i[i != j], j[i != j]
+
+    # Same-kind nesting: a feature inside polygons of its kind and group merges into the
+    # largest of them. Each merged set is represented by its largest polygon, its root; the
+    # rules below apply to roots, and every other feature follows its root.
+    nest = (kind_code[i] == kind_code[j]) & (group_code[i] == group_code[j])
+    a, b = _pick_lowest(i[nest], j[nest], -area[j[nest]])
+    merged = _components(a, b, n)
+    root = _pick_lowest(merged, pos, -area)[1][merged]  # largest area; ties: listed first
+    is_root = root == pos
+
+    # The highest-priority site around each subdivision (a nested site stands for its root).
+    in_site = is_root[i] & (role[i] == "subdivision") & (role[j] == "site")
+    sub, site = _pick_lowest(i[in_site], j[in_site], priority[j[in_site]])
+    host = np.full(n, -1)
+    host[sub] = root[site]
+
+    # Each root's opportunity is keyed by the feature it is anchored to (-1: none) and its
+    # group, so a site's own opportunity and the ones it hosts stay apart.
+    anchor = np.full(n, -1)
+    otype = np.full(n, None, dtype=object)
+    # Subdivisions in a site: absorbed by a site of their group, else hosted.
+    h = np.flatnonzero(host >= 0)
+    anchor[h] = host[h]
+    otype[h] = np.where(group_code[host[h]] == group_code[h], "site", "hosted")
+    # The remaining subdivisions: single-linkage clusters of one group within `distance`,
+    # anchored past the feature positions.
+    free = np.flatnonzero(is_root & (role == "subdivision") & (host < 0))
+    geoms = features.geometry.to_numpy()[free]
+    a, b = shapely.STRtree(geoms).query(geoms, predicate="dwithin", distance=distance)
+    same = group_code[free[a]] == group_code[free[b]]
+    anchor[free] = n + _components(a[same], b[same], len(free))
+    otype[free] = "cluster"
+    # Standalone features and sites with a group: one opportunity each.
+    own = is_root & ((role == "standalone") | ((role == "site") & (group_code >= 0)))
+    anchor[own], otype[own] = pos[own], role[own]
+    anchor, otype = anchor[root], otype[root]
+
+    valid = anchor >= 0
+    key = pd.DataFrame({"anchor": anchor, "group": group_code})[valid]
+    codes = np.full(n, -1)
+    codes[valid] = key.groupby(["anchor", "group"], sort=False).ngroup()
+    # Location: a site's or a standalone feature's own point; the mean of the root points of a
+    # hosted set or a cluster.
+    contributes = np.where(np.isin(otype, ["hosted", "cluster"]), is_root, anchor == pos)
+    xy = shapely.get_coordinates(points.geometry.values)
+    xy[~contributes] = np.nan
+    df = pd.DataFrame(
+        {
+            "group": group.to_numpy(),
+            "type": otype,
+            "site": np.where(np.isin(otype, ["site", "hosted"]), anchor, -1),
+            "x": xy[:, 0],
+            "y": xy[:, 1],
+        },
+        index=pd.Index(codes, name="opportunity_id"),
+    )[valid]
+    opps = df.groupby(level=0).agg(
+        {"group": "first", "type": "first", "site": "first", "x": "mean", "y": "mean"}
+    )
+    ids = features.index
+    site_ids = pd.Series(ids.take(np.maximum(opps["site"], 0)), index=opps.index)
+    if pd.api.types.is_integer_dtype(site_ids):
+        site_ids = site_ids.astype("Int64")
+    opps["site"] = site_ids.where(opps["site"] >= 0)
+    opportunities = gpd.GeoDataFrame(
+        opps[["group", "type", "site"]],
+        geometry=gpd.points_from_xy(opps["x"], opps["y"]),
+        crs=features.crs,
+    )
+    membership = pd.Series(codes, index=ids, name="opportunity_id").where(valid).astype("Int64")
+    types = opportunities["type"].value_counts()
+    logging.info(
+        f"{n:,} features grouped into {len(opportunities):,} opportunities "
+        f"({', '.join(f'{c:,} {t}' for t, c in types.items())})."
+    )
+    return opportunities, membership
 
 
 def sample_raster_at_points(
