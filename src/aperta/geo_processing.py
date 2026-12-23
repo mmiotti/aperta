@@ -410,7 +410,8 @@ def group_into_opportunities(
       count again).
 
     Args:
-        features: GeoDataFrame in a metric CRS, indexed by unique feature ids, with columns
+        features: GeoDataFrame in a metric CRS, indexed by unique feature ids, with columns:
+
             - `group`: the category the feature counts for. Empty (missing or `""`) only for
               a site that is not itself an opportunity, such as school grounds.
             - `kind`: what the feature is, for same-kind nesting (e.g. its OSM tag). All
