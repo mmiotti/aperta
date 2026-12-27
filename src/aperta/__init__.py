@@ -67,6 +67,9 @@ import logging
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
+from aperta import errors
+from aperta.network import Network
+
 try:
     __version__ = _pkg_version("aperta")
 except PackageNotFoundError:  # running from a source tree without install
@@ -91,4 +94,4 @@ if not hasattr(logging, "note"):
     logging.note = _logging_note  # type: ignore[attr-defined]
 
 
-__all__ = ["__version__", "NOTE"]
+__all__ = ["__version__", "NOTE", "Network", "errors"]

@@ -7,7 +7,18 @@ changes may occur in 0.x releases.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+- `Network` (module `network`): an immutable directed network for routing, built from node and
+  edge arrays with `Network.from_arrays`. Edges are named by `(u, v, key)`, parallel edges
+  included; integer and string ids keep their type. Weights and features are named columns:
+  `with_node_columns` and `with_edge_columns` join them by id or, for per-edge results, take them
+  by position, and return a new network. Nodes are stored in an order that makes searches
+  faster, so values are looked up by id; `fingerprint` identifies that order. The node column
+  `eligible` marks the largest strongly connected component, `prune` drops the rest, and
+  `network.eligible_nodes` gives the component that is left when edges are closed. The routing
+  functions do not take a `Network` yet.
+- `import aperta as ap` alone now gives access to `ap.Network` and to the exceptions in
+  `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 
