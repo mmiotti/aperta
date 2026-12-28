@@ -67,7 +67,7 @@ import logging
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
-from aperta import errors, od, routing
+from aperta import costs, errors, od, routing
 from aperta.network import Network
 from aperta.od import ODTable
 from aperta.routing import RouteFeature
@@ -96,4 +96,14 @@ if not hasattr(logging, "note"):
     logging.note = _logging_note  # type: ignore[attr-defined]
 
 
-__all__ = ["__version__", "NOTE", "Network", "ODTable", "RouteFeature", "errors", "od", "routing"]
+__all__ = [
+    "__version__",
+    "NOTE",
+    "Network",
+    "ODTable",
+    "RouteFeature",
+    "costs",
+    "errors",
+    "od",
+    "routing",
+]

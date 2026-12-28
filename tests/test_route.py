@@ -56,6 +56,14 @@ def toy_network(time=TIME, turned_around=False):
     )
 
 
+def three_streets(open_edges):
+    """A, B and C along two-way streets, A <--> B <--> C, and the time of each edge: `inf` for
+    those that `open_edges` (`{"AB": 1, ...}`) leaves out."""
+    net = ap.Network.from_arrays(list("ABC"), range(3), [0] * 3, u=list("ABBC"), v=list("BACB"))
+    edges = net.edges
+    return net, (edges["u"] + edges["v"]).map(open_edges).fillna(INF)
+
+
 def pairs_of(lists):
     """`{origin: [destination, ...]}` as a table of pairs. The destination layer is in the
     order in which the destinations first appear."""
@@ -178,7 +186,7 @@ class SnapTests(unittest.TestCase):
             ("no snap for one end", {"orig": homes, "dest": None}, "NoneType"),
             ("a table without nodes", homes.to_frame("node"), "node_id"),
             ("an array", homes.to_numpy(), "Series"),
-            ("no snap for places", None, "snap="),
+            ("no snap for places", None, "without a snap"),
         ]:
             with self.subTest(name), self.assertRaisesRegex(DataError, message):
                 route(toy_network(), self.PAIRS, edge_weight="time", snap=snap)
@@ -209,10 +217,6 @@ class NetworkTests(unittest.TestCase):
             np.testing.assert_array_equal(table["time_net"], [NAN, to_b, NAN])
 
     def test_a_closed_street_leaves_what_cannot_be_reached_infinitely_far(self):
-        # A, B and C along two-way streets: A <-1-> B <-2-> C
-        streets = ap.Network.from_arrays(
-            list("ABC"), range(3), [0] * 3, u=list("ABBC"), v=list("BACB")
-        )
         pairs = pairs_of({"A": ["B", "C"], "B": ["A", "C"], "C": ["A", "B", "C"]})
         for name, open_edges, costs in [
             ("all open", {"AB": 1, "BA": 1, "BC": 2, "CB": 2}, [1, 3, 1, 2, 3, 2, 0]),
@@ -220,9 +224,8 @@ class NetworkTests(unittest.TestCase):
             ("C cut off", {"AB": 1, "BA": 1}, [1, INF, 1, INF, INF, INF, 0]),
         ]:
             with self.subTest(name):
-                edges = streets.edges
-                time = (edges["u"] + edges["v"]).map(open_edges).fillna(INF)
-                table = route(streets, pairs, edge_weight=time)
+                net, time = three_streets(open_edges)
+                table = route(net, pairs, edge_weight=time)
                 self.assertEqual(table["time_net"].tolist(), costs)
 
     def test_the_way_back_is_routed_on_the_network_turned_around(self):

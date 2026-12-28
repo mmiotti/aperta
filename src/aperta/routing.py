@@ -119,7 +119,8 @@ def route(
     Routes run from node to node, so the result is a table between nodes. `snap` says which node
     each place has. The table lists each origin node once, with every node that a pair of one of
     its places leads to. Without a `snap`, its rows are the pairs, a repeated one once. The costs
-    are those on the network alone, without the ways between a place and its node.
+    are those on the network alone, without the ways between a place and its node:
+    `costs.door_to_door` adds them and returns the pairs of places.
 
     **What is not routed.**
 
@@ -159,7 +160,8 @@ def route(
 
     Returns:
         A table between nodes, with costs and features as float32. It keeps the fingerprints of
-        the network, the pairs and the snap it was routed for.
+        the network, the pairs and the snap it was routed for; with a routed table as `pairs`,
+        those of the pairs and the snap that table was routed for.
 
     Raises:
         DataError: on ids and origins that cannot be routed (above); on edge weights that are

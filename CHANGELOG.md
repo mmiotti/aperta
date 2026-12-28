@@ -27,8 +27,12 @@ changes may occur in 0.x releases.
   origin by origin. `ODTable.from_arrays` builds one from your own pairs, `filter` drops pairs.
 - `od.flat`: the pairs of two layers of places that are nearer than a radius in a straight line,
   for `routing.route`. It lists its pairs only when they are needed.
+- `costs.door_to_door`: costs from door to door for pairs of places, from the table between nodes
+  that `routing.route` returns. Each place has overheads of its own (first mile, last mile), also
+  where several share a node, and the rows are exactly the pairs. A table that was routed for
+  other pairs or with another snap raises, and so does a result above `max_pairs`.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
-  the modules `ap.od` and `ap.routing`, and the exceptions in `ap.errors`.
+  the modules `ap.od`, `ap.routing` and `ap.costs`, and the exceptions in `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 

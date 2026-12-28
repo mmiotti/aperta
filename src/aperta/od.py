@@ -9,8 +9,8 @@ weights. It lists its pairs only when they are needed, for some origins at a tim
 
 **Tables.** An `ODTable` lists pairs and holds values for them, such as travel times. It is what
 `routing.route` returns: there the origins and destinations are the network's nodes, and nodes
-that several places share are in it once. A table of your own (`ODTable.from_arrays`) can take
-the place of a pairs object.
+that several places share are in it once. `costs.door_to_door` makes a table of the pairs of
+places from it. A table of your own (`ODTable.from_arrays`) can take the place of a pairs object.
 """
 
 import hashlib
@@ -175,16 +175,17 @@ class ODTable:
         rows = np.repeat(self.offsets[origins] - starts, sizes) + np.arange(sizes.sum())
         return sizes, self.dest_pos[rows]
 
-    @property
+    @cached_property
     def _fingerprint(self) -> str:
         return _hash(self.orig_ids, self.dest_ids, self.offsets, self.dest_pos)
 
 
 class _Flat:
     """The pairs of `flat`. It has what a function that takes pairs reads of an `ODTable` too:
-    the ids of the two layers, `_network`, `_sizes`, `_listed` and `_fingerprint`."""
+    the ids of the two layers, `_network`, `_routed_for`, `_sizes`, `_listed` and
+    `_fingerprint`."""
 
-    _network = None
+    _network = _routed_for = None
 
     def __init__(
         self,
@@ -225,9 +226,7 @@ class _Flat:
         left_out = np.flatnonzero(self._itself >= 0)
         itself_xy = self._dest_xy[self._itself[left_out]]
         sizes[left_out] -= _is_nearer(self._orig_xy[left_out], itself_xy, self._r)
-        # About `_CHUNK` pairs at a time
-        cuts = np.flatnonzero(np.diff(np.cumsum(outer[unsure]) // _CHUNK)) + 1
-        for some in np.split(unsure, cuts):
+        for some in _chunks(unsure, outer[unsure]):
             sizes[some] = self._listed(some)[0]
         return sizes
 
@@ -246,6 +245,11 @@ class _Flat:
     def _fingerprint(self) -> str:
         layers = self.orig_ids, self._orig_xy, self.dest_ids, self._dest_xy
         return _hash(*layers, np.array(self._r), self._itself)
+
+
+def _chunks(origins: np.ndarray, sizes: np.ndarray) -> list[np.ndarray]:
+    """The origins in pieces of about `_CHUNK` pairs, given the number of pairs of each."""
+    return np.split(origins, np.flatnonzero(np.diff(np.cumsum(sizes) // _CHUNK)) + 1)
 
 
 def _is_nearer(a_xy: np.ndarray, b_xy: np.ndarray, r: float) -> np.ndarray:
@@ -295,8 +299,9 @@ def flat(orig, dest, r: float, *, include_self: bool = True) -> _Flat:
         include_self: Whether a place is paired with itself (the same id in both layers).
 
     Returns:
-        A pairs object, for `routing.route`. It holds the layers and the radius and lists its
-        pairs when they are needed. An origin without a destination in the radius stays in it.
+        A pairs object, for `routing.route` and `costs.door_to_door`. It holds the layers and the
+        radius and lists its pairs when they are needed. An origin without a destination in the
+        radius stays in it.
 
     Raises:
         DataError: on coordinates in degrees or in two different systems, on ids that are
@@ -337,13 +342,16 @@ def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
     return ids, xy
 
 
-def _snapped(net: Network, ids: pd.Index, snap, end: str) -> tuple[np.ndarray, np.ndarray]:
+def _snapped(
+    node_ids: pd.Index, ids: pd.Index, snap, end: str, where: str = "the network"
+) -> tuple[np.ndarray, np.ndarray]:
     """Which node each place of a layer has, as a number (-1: it has none), and the positions in
-    `net` of the nodes numbered this way, in the order in which they first appear. `snap` in the
-    forms that `routing.route` takes, `end` the layer's key in a dict of them."""
+    `node_ids` of the nodes numbered this way, in the order in which they first appear. `snap` in
+    the forms that `routing.route` takes, `end` the layer's key in a dict of them. `where` says
+    in an error what holds `node_ids`."""
     if snap is None:
-        where = "the network (without `snap=`, they must be node ids)"
-        return np.arange(len(ids)), _positions(net._node_id, ids, end, where)
+        where += " (without a snap, they must be node ids)"
+        return np.arange(len(ids)), _positions(node_ids, ids, end, where)
     if isinstance(snap, Mapping):
         if set(snap) != {"orig", "dest"}:
             raise DataError(f"A dict of snaps needs the keys 'orig' and 'dest', not {list(snap)}.")
@@ -359,7 +367,7 @@ def _snapped(net: Network, ids: pd.Index, snap, end: str) -> tuple[np.ndarray, n
         )
     places = _unique_ids(snap.index, "snap")
     number, nodes = pd.factorize(snap.iloc[_positions(places, ids, end, "the snap")])
-    return number, _positions(net._node_id, nodes, "node")
+    return number, _positions(node_ids, nodes, "node", where)
 
 
 def _node_pairs(
@@ -368,11 +376,7 @@ def _node_pairs(
     """The table between nodes that a route fills: each origin node once, with every node that a
     pair of one of its places leads to, and no columns yet. With it, the positions in `net` of
     its origins and of its destinations."""
-    if not isinstance(pairs, (ODTable, _Flat)):
-        raise DataError(
-            "`pairs` must come from a builder such as `od.flat`, or be an ODTable, not a "
-            f"{type(pairs).__name__}."
-        )
+    _check_pairs(pairs)
     if pairs._network is not None:
         if snap is not None:
             raise DataError(
@@ -381,8 +385,8 @@ def _node_pairs(
             )
         if pairs._network != net.fingerprint:
             raise DataError("The pairs are between the nodes of another network than this one.")
-    orig_row, orig_nodes = _snapped(net, pairs.orig_ids, snap, "orig")
-    dest_col, dest_nodes = _snapped(net, pairs.dest_ids, snap, "dest")
+    orig_row, orig_nodes = _snapped(net._node_id, pairs.orig_ids, snap, "orig")
+    dest_col, dest_nodes = _snapped(net._node_id, pairs.dest_ids, snap, "dest")
     orig_ids, dest_ids = net._node_id[orig_nodes], net._node_id[dest_nodes]
     ineligible = orig_ids[~net._eligible[orig_nodes]]
     if len(ineligible):
@@ -394,10 +398,47 @@ def _node_pairs(
         )
     offsets, dest_pos = _merged(pairs, orig_row, dest_col, len(orig_ids), len(dest_ids))
     # The snap as the node ids and which of them each place has. The table alone does not show it
-    # when two places swap their nodes.
-    routed_for = pairs._fingerprint, _hash(orig_ids, orig_row, dest_ids, dest_col)
+    # when two places swap their nodes. Pairs that are themselves a routed table have the same
+    # rows as this one, so what those were listed for holds here too.
+    routed_for = pairs._routed_for or (
+        pairs._fingerprint,
+        _hash(orig_ids, orig_row, dest_ids, dest_col),
+    )
     table = ODTable(orig_ids, dest_ids, offsets, dest_pos, {}, net.fingerprint, routed_for)
     return table, orig_nodes, dest_nodes
+
+
+def _access_points(table: ODTable, pairs: ODTable | _Flat, access) -> tuple[np.ndarray, np.ndarray]:
+    """The row that each origin of the pairs has in a table between nodes, and the column that
+    each destination has (-1: a place without a node). `access` in the forms of `snap`. Raises on
+    a table that was routed for other pairs or with another snap (see `_node_pairs`)."""
+    _check_pairs(pairs)
+    for_pairs, for_snap = table._routed_for or (None, None)
+    if for_pairs is not None and for_pairs != pairs._fingerprint:
+        raise DataError(
+            "The table was routed for other pairs. Pass those, or route these. If it was routed "
+            "with another routed table as its pairs, pass the pairs and the snap of the first "
+            "route."
+        )
+    where = "the table" if for_snap is None else "the table, which was routed with another snap"
+    orig, orig_nodes = _snapped(table.orig_ids, pairs.orig_ids, access, "orig", where)
+    dest, dest_nodes = _snapped(table.dest_ids, pairs.dest_ids, access, "dest", where)
+    # A place without a node is numbered -1 and finds the -1 at the end
+    row, col = np.append(orig_nodes, -1)[orig], np.append(dest_nodes, -1)[dest]
+    if for_snap is not None and for_snap != _hash(table.orig_ids, row, table.dest_ids, col):
+        raise DataError(
+            "The table was routed with another snap: some places have another node in `access`. "
+            "Pass the snap it was routed with, or route with this one."
+        )
+    return row, col
+
+
+def _check_pairs(pairs) -> None:
+    if not isinstance(pairs, (ODTable, _Flat)):
+        raise DataError(
+            "`pairs` must come from a builder such as `od.flat`, or be an ODTable, not a "
+            f"{type(pairs).__name__}."
+        )
 
 
 def _merged(
