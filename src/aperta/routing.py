@@ -452,14 +452,19 @@ class RouteSet:
 
 
 def route_set(
-    net: Network, pairs, *, edge_weight, snap=None, threads: int | None = None
+    net: Network,
+    pairs,
+    *,
+    edge_weight,
+    snap=None,
+    max_edges: float | None = 1e9,
+    threads: int | None = None,
 ) -> RouteSet:
     """The routes themselves, for single pairs of places: one for each row of a table.
 
     They are the routes that `route` and `one_to_one` go by. To add something up along each route,
     use the features of these two: they do not write the routes out. Written out, a route takes 4
-    bytes for each of its edges, and twice that while the set is built. No limit guards the size
-    of the set, as `max_pairs` does in `route`.
+    bytes for each of its edges, and twice that while the set is built.
 
     What is not routed is as in `route`: an id that the snap or the network does not hold raises,
     and so does an origin whose node is not eligible. A pair has no route (`RouteSet.found`) if
@@ -471,14 +476,25 @@ def route_set(
         pairs: A table of trips with the columns `orig` and `dest`, in any order, where a pair
             can be there twice; or an `ODTable`, such as `route` and `costs.door_to_door` return.
         edge_weight, snap, threads: As in `route`.
+        max_edges: Raise if the routes of all rows have more edges than this in total. They are
+            counted in a first search, about half of the run, before a route is written. None: no
+            limit.
 
     Raises:
         DataError: on ids and origins that cannot be routed (above), on edge weights as in
             `route`, on a table between nodes that comes with a `snap` or belongs to another
-            network, and on pairs without rows, such as those of `od.flat`.
+            network, on pairs without rows, such as those of `od.flat`, and on routes with more
+            edges than `max_edges`.
     """
     *node_pairs, of_row = _node_pairs(net, pairs, snap)
-    edges, offsets, found = _kernel.routes(net, edge_weight, *node_pairs, threads=threads)
+
+    def check(n_edges: np.ndarray) -> None:
+        # By row: a repeated pair counts each time, and a row that is not searched has no edges
+        _check_size(np.append(n_edges, 0)[of_row].sum(), max_edges, 4, what="edges")
+
+    edges, offsets, found = _kernel.routes(
+        net, edge_weight, *node_pairs, check=check, threads=threads
+    )
     # After the last pair, an empty route for the rows that are not searched
     offsets, found = np.append(offsets, offsets[-1]), np.append(found, False)
     offsets, edges = _rows_of(offsets, edges, of_row)

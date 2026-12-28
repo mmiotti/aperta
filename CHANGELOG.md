@@ -43,6 +43,8 @@ changes may occur in 0.x releases.
 - `routing.route_set` and `RouteSet`: the routes themselves, as the edges each of them passes, for
   every row of a table of trips or of an `ODTable`. `RouteSet.edge_counts` counts the routes, or
   the trips, on every edge; `RouteSet.sum_over` adds up a value of the edges along each route.
+  Routes with more edges in total than `max_edges` raise before they fill the memory (default:
+  1e9 edges, 4 GB, and twice that while the set is built).
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
   `ap.RouteSet`, the modules `ap.od`, `ap.routing` and `ap.costs`, and the exceptions in
   `ap.errors`.

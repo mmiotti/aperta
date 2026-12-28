@@ -642,19 +642,21 @@ def _check_pairs(pairs) -> None:
 
 
 def _check_size(
-    n_pairs: float,
-    max_pairs: float | None,
-    pair_size: int,
+    n: float,
+    limit: float | None,
+    item_size: int,
     how_exact: str = "",
     advice: str = "Pass fewer pairs",
+    what: str = "pairs",
 ) -> None:
-    """Raises if a result has more pairs than the `max_pairs` of the call. `pair_size` is the
-    number of bytes per pair, and `how_exact` a word before the numbers, such as "about "."""
-    if max_pairs is not None and n_pairs > max_pairs:
+    """Raises if a result has more pairs, or more of another `what`, than the limit of the call,
+    its argument `max_<what>`. `item_size` is the number of bytes for each, and `how_exact` a word
+    before the numbers, such as "about "."""
+    if limit is not None and n > limit:
         raise DataError(
-            f"The result would have {how_exact}{n_pairs:,.0f} pairs and take {how_exact}"
-            f"{n_pairs * pair_size / 1e9:,.1f} GB. {advice}, or raise the limit (`max_pairs`, "
-            f"now {max_pairs:,.0f})."
+            f"The result would have {how_exact}{n:,.0f} {what} and take {how_exact}"
+            f"{n * item_size / 1e9:,.1f} GB. {advice}, or raise the limit (`max_{what}`, now "
+            f"{limit:,.0f})."
         )
 
 

@@ -40,7 +40,7 @@ add up to more than float32's highest value (3.4e38).
 """
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import numba
@@ -186,12 +186,14 @@ def routes(
     targets: np.ndarray,
     offsets: np.ndarray,
     *,
+    check: Callable[[np.ndarray], None] | None = None,
     threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The edges of the route from each origin to each of its targets, without a cutoff.
 
     The arguments are those of `search`. It searches twice: to count the edges of the routes,
-    then to write them.
+    then to write them. In between, `check` gets the number of edges of each route, and can raise
+    if they are too many.
 
     Returns:
         edges: Edge positions, one route after the other, each from its origin to its target.
@@ -202,6 +204,8 @@ def routes(
     one_per_edge = Feature(np.ones(len(net._head)))
     counted = _run(net, graph, query, threads, features=[one_per_edge])
     n_edges = np.nan_to_num(counted.features[0]).astype(np.int64)  # float32 is exact up to 2**24
+    if check is not None:
+        check(n_edges)
     route_offsets = np.append(0, np.cumsum(n_edges))
     out = _run(net, graph, query, threads, route_offsets=route_offsets)
     return out.edges, route_offsets, np.isfinite(out.cost)

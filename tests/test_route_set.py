@@ -10,6 +10,7 @@ The hand-worked cases use the toy network of `test_route` (one-way edges, with t
 Nothing leads to E, so E is not eligible. Every other node reaches every other one.
 """
 
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -131,6 +132,30 @@ class RouteTests(unittest.TestCase):
         for array in (routes.edges, routes.offsets, routes.found):
             with self.assertRaisesRegex(ValueError, "read-only"):
                 array[0] = 0
+
+    def test_the_limit_counts_the_edges_of_every_row(self):
+        # CD DA, AB BC CD, no route to E, AB, and CD DA again: 8 edges, where the kernel, which
+        # searches a repeated trip once, finds 6
+        net, trips = toy_network(), trips_of("CA", "AD", "AE", "AB", "CA")
+        for limit in (8, None):
+            routes = route_set(net, trips, edge_weight="time", max_edges=limit)
+            self.assertEqual(len(routes.edges), 8)
+        with self.assertRaisesRegex(DataError, r"8 edges.*`max_edges`, now 7\)"):
+            route_set(net, trips, edge_weight="time", max_edges=7)
+
+    def test_routes_that_would_fill_the_memory_raise_before_they_are_written(self):
+        # Around a ring of 10,000 one-way streets, the routes from a node to all nodes pass
+        # 0 + 1 + ... + 9,999 = 49,995,000 edges. From 21 nodes they pass 21 times as many, which
+        # is just above the default of a billion, at 4 bytes each
+        n = 10_000
+        nodes = np.arange(n)
+        ring = ap.Network.from_arrays(nodes, nodes, np.zeros(n), nodes, np.roll(nodes, -1))
+        trips = pd.DataFrame({"orig": np.repeat(nodes[:21], n), "dest": np.tile(nodes, 21)})
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        with self.assertRaisesRegex(DataError, r"1,049,895,000 edges.*4\.2 GB.*max_edges"):
+            route_set(ring, trips, edge_weight=np.ones(n))
+        self.assertLess(tracemalloc.get_traced_memory()[1], 1e9)  # at the peak
 
 
 class AlongRouteTests(unittest.TestCase):
