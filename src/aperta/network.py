@@ -274,7 +274,7 @@ class Network:
             rows = self._rows_in_order(pos, "edges")
             added |= _own_columns(table.drop(columns=ids), rows, "edges")
         for name, values in columns.items():
-            self._check_edge_order(values, name)
+            self._check_order(values, name, "edges")
         added |= _own_columns(columns, np.arange(len(self._key)), "edges")
         new = copy.copy(self)  # shares the arrays, and the id lookups built so far
         new._edge_columns = {**self._edge_columns, **added}
@@ -318,15 +318,16 @@ class Network:
             raise DataError(f"{(pos < 0).sum()} edge ids not in the network, e.g. {u}:{v}:{key}.")
         return pos
 
-    def _check_edge_order(self, values, name: str) -> None:
-        """Raises unless `values` can be read as one value per edge, in the order of `edges`."""
-        m = len(self._key)
-        if isinstance(values, pd.Series) and not values.index.equals(pd.RangeIndex(m)):
+    def _check_order(self, values, name: str, what: str) -> None:
+        """Raises unless `values` can be read as one value per row of the "nodes" or the
+        "edges", in the order of that table."""
+        index = self._node_id if what == "nodes" else pd.RangeIndex(len(self._key))
+        if isinstance(values, pd.Series) and not values.index.equals(index):
             raise DataError(
-                f"`{name}` is a Series on another index than `edges` of this network. To join "
-                "values by id, pass a table with `edge_id` to `with_edge_columns`."
+                f"`{name}` is a Series on another index than `{what}` of this network. To join "
+                f"values by id, pass a table with ids to `with_{what[:-1]}_columns`."
             )
-        _check_length(values, m, name, "edges")
+        _check_length(values, len(index), name, what)
 
     def _edge_weight(self, edge_weight) -> np.ndarray:
         """The weights a search uses, from an edge column's name or from one value per edge:
@@ -338,7 +339,7 @@ class Network:
                     f"No edge column `{edge_weight}`; the network has {list(self._edge_columns)}."
                 )
             name, edge_weight = edge_weight, self._edge_columns[edge_weight]
-        self._check_edge_order(edge_weight, name)
+        self._check_order(edge_weight, name, "edges")
         weight = _as_numbers(edge_weight, name)
         invalid = ~(weight >= 0)
         if invalid.any():

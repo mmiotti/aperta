@@ -70,3 +70,22 @@ jobs:
 
       - name: Run tests
         run: python -m unittest discover -s tests -t .
+
+  test-uncompiled:
+    # The tests with numba switched off. Compiled code does not check array bounds: an index
+    # outside an array reads or writes other memory there, and raises only here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install aperta + all extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[osm,topo,h3]"
+      - name: Run tests without compilation
+        run: python -m unittest discover -s tests -t .
+        env:
+          NUMBA_DISABLE_JIT: "1"
