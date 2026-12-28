@@ -614,8 +614,6 @@ class RejectedInputTests(unittest.TestCase):
             _kernel.Feature(node_series.reset_index(drop=True), on="node"),
             _kernel.Feature(per_edge, "mean", weight=per_node),
             _kernel.Feature(per_edge, "mean", weight=edge_series[::-1]),
-            _kernel.Feature(per_edge, "avg"),
-            _kernel.Feature(per_edge, on="nodes"),
         ]:
             with self.subTest(feature=feature), self.assertRaises(DataError):
                 _kernel.search(net, "time", *as_lists(net, {"A": ["D"]}), features=[feature])
@@ -695,8 +693,9 @@ class ThreadTests(unittest.TestCase):
             self.assertEqual(call.result(timeout=30).cost.tolist(), [5, 6])
 
     def test_other_python_threads_go_on_during_a_call(self):
-        # The main thread notes the time every millisecond. If the call held Python's lock (the
-        # GIL), there would be no note from the middle half of it.
+        # The main thread notes the time over and over. If the call held Python's lock (the GIL),
+        # there would be no note from the middle half of it. A sleep of 0 gives up the lock
+        # without waiting; a longer one can outlast the call.
         net, origins, _ = random_case("grid, two-way", "continuous", 5000)
         every_node = np.arange(len(net.nodes))
 
@@ -711,7 +710,7 @@ class ThreadTests(unittest.TestCase):
             running = pool.submit(call)
             while not running.done():
                 notes.append(time.perf_counter())
-                time.sleep(0.001)
+                time.sleep(0)
         start, end = running.result()
         quarter = (end - start) / 4
         self.assertTrue(any(start + quarter < note < end - quarter for note in notes))

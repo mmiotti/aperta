@@ -48,7 +48,7 @@ import numpy as np
 from numba import njit, prange
 
 from aperta.errors import DataError
-from aperta.network import Network
+from aperta.network import Network, _as_offsets, _as_positions
 
 # What `_Work.pos` says of a node that is not in the heap
 _UNSEEN, _SETTLED = -1, -2
@@ -62,7 +62,8 @@ _ONE_PARALLEL_CALL = threading.Lock()
 
 
 class Feature(NamedTuple):
-    """What to collect along each route: a reduction of its edges' or its nodes' values."""
+    """What to collect along each route: a reduction of its edges' or its nodes' values.
+    `RouteFeature`, which callers pass, checks `agg` and `on`."""
 
     values: np.ndarray  # one number per edge of the network, or per node, in their order
     agg: str = "sum"  # or "mean", "min", "max"
@@ -232,13 +233,7 @@ def _query(net: Network, origins, targets, offsets, cutoff=None, target_weight=N
     if shared:
         offsets = np.arange(len(origins) + 1, dtype=np.int64) * len(targets)
     else:
-        offsets = _as_positions(offsets, len(targets) + 1, "offsets", np.int64)
-        fits = len(offsets) == len(origins) + 1 and offsets[0] == 0 and offsets[-1] == len(targets)
-        if not fits or (np.diff(offsets) < 0).any():
-            raise DataError(
-                "`offsets` must have one value per origin and one more, rising from 0 to the "
-                "number of targets."
-            )
+        offsets = _as_offsets(offsets, len(origins), len(targets))
     volumes = target_weight is not None
     target_weight = np.array(target_weight if volumes else [], np.float64)
     if volumes:
@@ -256,17 +251,6 @@ def _query(net: Network, origins, targets, offsets, cutoff=None, target_weight=N
             f"`cutoff` must be a number from 0 up, or None for no limit, not {cutoff!r}."
         )
     return _Query(origins, targets, offsets, shared, float(limit), volumes, target_weight.ravel())
-
-
-def _as_positions(values, size: int, name: str, dtype: type) -> np.ndarray:
-    """`values` as a new array of `dtype`; raises unless they are positions below `size`."""
-    values = np.asarray(values)
-    flat_integers = values.ndim == 1 and values.dtype.kind in "iu"
-    if not flat_integers or values.min(initial=0) < 0 or values.max(initial=0) >= size:
-        raise DataError(
-            f"`{name}` must be a flat array of positions: integers from 0 to {size - 1}."
-        )
-    return values.astype(dtype)
 
 
 def _run(net: Network, graph, query, threads, features=(), route_offsets=None) -> _Out:
@@ -302,11 +286,6 @@ def _reductions(net: Network, features: Sequence[Feature]) -> _Reductions:
     values = np.empty((len(features), len(head)))
     weight = np.empty_like(values)
     for f, feature in enumerate(features):
-        if feature.agg not in _AGG or feature.on not in ("edge", "node"):
-            raise DataError(
-                "`Feature.agg` must be sum, mean, min or max, and `Feature.on` edge or node: "
-                f"not {feature.agg!r} on {feature.on!r}."
-            )
         on_nodes = feature.on == "node"
         net._check_order(feature.values, "Feature.values", "nodes" if on_nodes else "edges")
         values[f] = np.asarray(feature.values)[head] if on_nodes else feature.values
@@ -316,7 +295,8 @@ def _reductions(net: Network, features: Sequence[Feature]) -> _Reductions:
             else:
                 net._check_order(feature.weight, "Feature.weight", "edges")
                 weight[f] = feature.weight
-                values[f] *= weight[f]
+                with np.errstate(invalid="ignore"):  # 0 * inf, on an edge closed in a time column
+                    values[f] *= weight[f]
     return _Reductions(
         values=values,
         weight=weight,

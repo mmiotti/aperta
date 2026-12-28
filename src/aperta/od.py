@@ -1,0 +1,447 @@
+"""Origin-destination structures: tables of pairs, and the builders that say which pairs to route.
+
+A **layer** is a set of places with unique ids: cells, homes, shops, or the nodes of a network.
+A pair joins a place of the origin layer to one of the destination layer.
+
+**Pairs of places.** A builder such as `flat` returns a pairs object: the two layers and a rule
+that follows from geometry alone, so the same pairs serve every mode and every set of edge
+weights. It lists its pairs only when they are needed, for some origins at a time.
+
+**Tables.** An `ODTable` lists pairs and holds values for them, such as travel times. It is what
+`routing.route` returns: there the origins and destinations are the network's nodes, and nodes
+that several places share are in it once. A table of your own (`ODTable.from_arrays`) can take
+the place of a pairs object.
+"""
+
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from functools import cached_property
+from typing import Any
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+from numba import njit
+from scipy.spatial import KDTree
+
+from aperta.errors import DataError
+from aperta.network import (
+    Network,
+    _as_numbers,
+    _as_offsets,
+    _as_positions,
+    _check_length,
+    _crs_name,
+    _positions,
+    _unique_ids,
+)
+
+# About how many pairs of places are listed at a time, on the way to pairs of nodes
+_CHUNK = 5_000_000
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class ODTable:
+    """Pairs from an origin layer to a destination layer, with columns of values.
+
+    The pairs are stored origin by origin. Those of the i-th origin, `orig_ids[i]`, are the rows
+    `offsets[i]` to `offsets[i + 1]`, and `dest_pos` says which destination each row leads to:
+
+        rows = slice(table.offsets[i], table.offsets[i + 1])
+        table.dest_ids[table.dest_pos[rows]]        # the destinations of origin i
+        table["time_net"][rows]                     # a column for them
+
+    An origin may have no pairs. A table does not change: its arrays are read-only, and `filter`
+    returns a new one. Build one with `ODTable.from_arrays`, which checks and copies its input.
+
+    Attributes:
+        orig_ids: Ids of the origins, those without pairs included.
+        dest_ids: Ids of the destinations, those that no pair leads to included.
+        offsets: Where the pairs of each origin start, and at last where they end.
+        dest_pos: For each pair, the position of its destination in `dest_ids`.
+    """
+
+    orig_ids: pd.Index
+    dest_ids: pd.Index
+    offsets: np.ndarray
+    dest_pos: np.ndarray
+    _columns: dict[str, np.ndarray]
+    # Of a table between nodes: the fingerprint of their network, and those of the pairs and the
+    # snap it was routed for
+    _network: str | None = None
+    _routed_for: tuple[str, str] | None = None
+
+    def __post_init__(self):
+        for array in (self.offsets, self.dest_pos, *self._columns.values()):
+            array.flags.writeable = False
+
+    @classmethod
+    def from_arrays(
+        cls,
+        orig_ids,
+        dest_ids,
+        offsets,
+        dest_pos,
+        columns: Mapping[str, Any] | pd.DataFrame | None = None,
+    ) -> "ODTable":
+        """Build a table from the ids of the two layers and the pairs of each origin.
+
+        Everything is read by position and copied.
+
+        Args:
+            orig_ids, dest_ids: Unique ids of the origins and of the destinations.
+            offsets: Where the pairs of each origin start, and at last where they end: one value
+                per origin and one more, rising from 0 to the number of pairs.
+            dest_pos: For each pair, the position of its destination in `dest_ids`.
+            columns: Values per pair, by name: numbers or booleans.
+
+        Raises:
+            DataError: on offsets that do not fit the pairs, on positions outside `dest_ids`, on
+                ids that are missing or repeated, and on columns of another length.
+        """
+        orig_ids = _unique_ids(pd.Index(orig_ids, copy=True), "orig_ids")
+        dest_ids = _unique_ids(pd.Index(dest_ids, copy=True), "dest_ids")
+        dest_pos = _as_positions(dest_pos, len(dest_ids), "dest_pos", np.int32)
+        own = {}
+        for name, values in ({} if columns is None else columns).items():
+            _check_length(values, len(dest_pos), name, "pairs")
+            own[name] = _as_numbers(values, name, dtype=None)
+        offsets = _as_offsets(offsets, len(orig_ids), len(dest_pos))
+        return cls(orig_ids, dest_ids, offsets, dest_pos, own)
+
+    def __repr__(self) -> str:
+        return (
+            f"ODTable: {len(self.orig_ids):,} origins x {len(self.dest_ids):,} destinations "
+            f"({self.orig_layer} x {self.dest_layer}), {len(self.dest_pos):,} pairs\n"
+            f"  columns: {', '.join(self._columns) or 'none'}"
+        )
+
+    @property
+    def orig_layer(self) -> str:
+        """What the origins are: "nodes" of a network, or "orig", places of the caller."""
+        return "orig" if self._network is None else "nodes"
+
+    @property
+    def dest_layer(self) -> str:
+        """What the destinations are: "nodes" of a network, or "dest", places of the caller."""
+        return "dest" if self._network is None else "nodes"
+
+    def __getitem__(self, column: str) -> np.ndarray:
+        """The values of a column, one per pair."""
+        if column not in self._columns:
+            raise DataError(f"No column `{column}`; the table has {list(self._columns)}.")
+        return self._columns[column]
+
+    def filter(self, mask) -> "ODTable":
+        """A new table with the pairs where `mask` is True.
+
+        The layers stay as they are: an origin that loses all its pairs is kept, without any. To
+        drop the pairs that a route did not reach:
+
+            table.filter(np.isfinite(table["time_net"]))
+
+        Pairs dropped this way are gone for whatever uses the table as its pairs. Where several
+        sets of edge weights share the pairs, drop only what none of them reaches: with the
+        weights that reach farthest, or with the union over all of them.
+
+        Args:
+            mask: One boolean per pair.
+        """
+        mask = np.asarray(mask)
+        if mask.dtype != bool or mask.shape != self.dest_pos.shape:
+            raise DataError(
+                f"`mask` must hold one boolean for each of the {len(self.dest_pos)} pairs, not "
+                f"{mask.dtype} values in the shape {mask.shape}."
+            )
+        kept = np.flatnonzero(mask)
+        return replace(
+            self,
+            offsets=np.searchsorted(kept, self.offsets),
+            dest_pos=self.dest_pos[kept],
+            _columns={name: values[kept] for name, values in self._columns.items()},
+        )
+
+    @property
+    def _sizes(self) -> np.ndarray:
+        """Number of pairs per origin."""
+        return np.diff(self.offsets)
+
+    def _listed(self, origins: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The pairs of some origins, one origin after the other: their number per origin, and
+        the position of each one's destination."""
+        sizes = self._sizes[origins]
+        starts = np.cumsum(sizes) - sizes  # of each origin, in the result
+        rows = np.repeat(self.offsets[origins] - starts, sizes) + np.arange(sizes.sum())
+        return sizes, self.dest_pos[rows]
+
+    @property
+    def _fingerprint(self) -> str:
+        return _hash(self.orig_ids, self.dest_ids, self.offsets, self.dest_pos)
+
+
+class _Flat:
+    """The pairs of `flat`. It has what a function that takes pairs reads of an `ODTable` too:
+    the ids of the two layers, `_network`, `_sizes`, `_listed` and `_fingerprint`."""
+
+    _network = None
+
+    def __init__(
+        self,
+        orig_ids: pd.Index,
+        orig_xy: np.ndarray,
+        dest_ids: pd.Index,
+        dest_xy: np.ndarray,
+        r: float,
+        include_self: bool,
+    ):
+        self.orig_ids, self.dest_ids = orig_ids, dest_ids
+        self._orig_xy, self._dest_xy, self._r = orig_xy, dest_xy, r
+        self._tree = KDTree(dest_xy)
+        # SciPy's tree computes distances in its own way, so their last digits can differ from
+        # those of `_is_nearer`, which decides. The tree is trusted outside this band around the
+        # radius, far wider than any rounding; a distance inside it is measured.
+        self._inner, self._outer = r * (1 - 1e-9), r * (1 + 1e-9)
+        # The destination that is the origin itself, where it is left out; -1: none
+        self._itself = np.full(len(orig_ids), -1)
+        if not include_self:
+            self._itself = dest_ids.get_indexer(orig_ids)
+
+    def __repr__(self) -> str:
+        return (
+            f"od.flat: {len(self.orig_ids):,} origins x {len(self.dest_ids):,} destinations "
+            f"(orig x dest), {self._sizes.sum():,} pairs nearer than {self._r:,g}"
+        )
+
+    @cached_property
+    def _sizes(self) -> np.ndarray:
+        """Number of pairs per origin. Counted on the tree, without listing them, except for the
+        origins that have a destination in the band around the radius."""
+        sizes, outer = (
+            self._tree.query_ball_point(self._orig_xy, r, return_length=True).astype(np.int64)
+            for r in (self._inner, self._outer)
+        )
+        unsure = np.flatnonzero(outer > sizes)
+        left_out = np.flatnonzero(self._itself >= 0)
+        itself_xy = self._dest_xy[self._itself[left_out]]
+        sizes[left_out] -= _is_nearer(self._orig_xy[left_out], itself_xy, self._r)
+        # About `_CHUNK` pairs at a time
+        cuts = np.flatnonzero(np.diff(np.cumsum(outer[unsure]) // _CHUNK)) + 1
+        for some in np.split(unsure, cuts):
+            sizes[some] = self._listed(some)[0]
+        return sizes
+
+    def _listed(self, origins: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The pairs of some origins, one origin after the other: their number per origin, and
+        the position of each one's destination, ascending."""
+        xy = self._orig_xy[origins]
+        near = KDTree(xy).sparse_distance_matrix(self._tree, self._outer, output_type="ndarray")
+        unsure = np.flatnonzero(near["v"] >= self._inner)
+        is_nearer = _is_nearer(xy[near["i"][unsure]], self._dest_xy[near["j"][unsure]], self._r)
+        if not is_nearer.all():  # else no copy
+            near = np.delete(near, unsure[~is_nearer])
+        return _by_origin(near["i"], near["j"], self._itself[origins], len(self.dest_ids))
+
+    @cached_property
+    def _fingerprint(self) -> str:
+        layers = self.orig_ids, self._orig_xy, self.dest_ids, self._dest_xy
+        return _hash(*layers, np.array(self._r), self._itself)
+
+
+def _is_nearer(a_xy: np.ndarray, b_xy: np.ndarray, r: float) -> np.ndarray:
+    """Whether each point of `a_xy` is nearer than `r` to the point of `b_xy` in its row: the
+    rule of `flat`. The distance is the root of dx² + dy², as floats give it."""
+    apart = a_xy - b_xy
+    return np.sqrt(apart[:, 0] ** 2 + apart[:, 1] ** 2) < r
+
+
+@njit(cache=True)
+def _by_origin(orig, dest, itself, n_dests):
+    """Pairs in any order, as their number per origin and the destination of each, by origin and
+    then by destination. Leaves out the destination `itself` of each origin (-1: none).
+
+    Two passes of a counting sort, by destination and then by origin: a general sort would take
+    longer than finding the pairs."""
+    n_orig, start = np.zeros(len(itself), np.int64), np.zeros(n_dests + 1, np.int64)
+    for i, j in zip(orig, dest):
+        if j != itself[i]:
+            n_orig[i] += 1
+            start[j] += 1
+    start = np.cumsum(start)  # where each destination's pairs end, until they are filled in
+    by_dest = np.empty(start[-1], np.int32)  # the origins of destination 0, then those of 1, ...
+    for i, j in zip(orig, dest):
+        if j != itself[i]:
+            start[j] -= 1
+            by_dest[start[j]] = i
+    listed, row = np.empty(len(by_dest), np.int32), np.cumsum(n_orig) - n_orig
+    for j in range(n_dests):
+        for i in by_dest[start[j] : start[j + 1]]:
+            listed[row[i]] = j
+            row[i] += 1
+    return n_orig, listed
+
+
+def flat(orig, dest, r: float, *, include_self: bool = True) -> _Flat:
+    """Pairs of each origin with every destination nearer than a radius, in a straight line.
+
+    Args:
+        orig, dest: The two layers: GeoDataFrames or GeoSeries, indexed by unique ids, in the
+            same projected coordinate system. Lines and polygons count from their centroid. For
+            pairs within one layer, pass it twice.
+        r: The radius, in the units of the coordinate system. A destination exactly at this
+            distance is not in. Where coordinates are not whole numbers, a distance that equals
+            the radius on paper can round to either side of it: on a regular grid, choose a
+            radius between two of its distances.
+        include_self: Whether a place is paired with itself (the same id in both layers).
+
+    Returns:
+        A pairs object, for `routing.route`. It holds the layers and the radius and lists its
+        pairs when they are needed. An origin without a destination in the radius stays in it.
+
+    Raises:
+        DataError: on coordinates in degrees or in two different systems, on ids that are
+            repeated or missing, on a place without a geometry, and on a radius that is not
+            above 0.
+    """
+    if not r > 0:
+        raise DataError(f"`r` must be a distance above 0, not {r!r}.")
+    orig_ids, orig_xy = _places(orig, "orig")
+    dest_ids, dest_xy = _places(dest, "dest")
+    if orig.crs != dest.crs:
+        raise DataError(
+            f"`orig` is in {_crs_name(orig.crs)} and `dest` in {_crs_name(dest.crs)}. Bring them "
+            "into one coordinate system with `to_crs`."
+        )
+    return _Flat(orig_ids, orig_xy, dest_ids, dest_xy, float(r), include_self)
+
+
+def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
+    """Ids and coordinates (one row per place) of a layer."""
+    if not isinstance(layer, (gpd.GeoDataFrame, gpd.GeoSeries)):
+        raise DataError(
+            f"`{end}` must be a GeoDataFrame or a GeoSeries, not a {type(layer).__name__}."
+        )
+    if layer.crs is not None and layer.crs.is_geographic:
+        raise DataError(
+            f"`{end}` is in {_crs_name(layer.crs)}, in degrees, which are no distances. Project "
+            "it with `to_crs`."
+        )
+    ids = _unique_ids(pd.Index(layer.index, copy=True), end)
+    centroids = layer.geometry.centroid
+    xy = np.column_stack([centroids.x.to_numpy(float), centroids.y.to_numpy(float)])
+    nowhere = ~np.isfinite(xy).all(axis=1)
+    if nowhere.any():
+        raise DataError(
+            f"{nowhere.sum()} places of `{end}` have no geometry, e.g. {list(ids[nowhere][:3])}."
+        )
+    return ids, xy
+
+
+def _snapped(net: Network, ids: pd.Index, snap, end: str) -> tuple[np.ndarray, np.ndarray]:
+    """Which node each place of a layer has, as a number (-1: it has none), and the positions in
+    `net` of the nodes numbered this way, in the order in which they first appear. `snap` in the
+    forms that `routing.route` takes, `end` the layer's key in a dict of them."""
+    if snap is None:
+        where = "the network (without `snap=`, they must be node ids)"
+        return np.arange(len(ids)), _positions(net._node_id, ids, end, where)
+    if isinstance(snap, Mapping):
+        if set(snap) != {"orig", "dest"}:
+            raise DataError(f"A dict of snaps needs the keys 'orig' and 'dest', not {list(snap)}.")
+        snap = snap[end]
+    if isinstance(snap, pd.DataFrame):
+        if "node_id" not in snap:
+            raise DataError(f"A snap needs a column `node_id`; this one has {list(snap)}.")
+        snap = snap["node_id"]
+    if not isinstance(snap, pd.Series):
+        raise DataError(
+            "A snap must be a Series of node ids or a table with a `node_id` column, indexed by "
+            f"the ids of the places, not a {type(snap).__name__}."
+        )
+    places = _unique_ids(snap.index, "snap")
+    number, nodes = pd.factorize(snap.iloc[_positions(places, ids, end, "the snap")])
+    return number, _positions(net._node_id, nodes, "node")
+
+
+def _node_pairs(
+    net: Network, pairs: ODTable | _Flat, snap
+) -> tuple[ODTable, np.ndarray, np.ndarray]:
+    """The table between nodes that a route fills: each origin node once, with every node that a
+    pair of one of its places leads to, and no columns yet. With it, the positions in `net` of
+    its origins and of its destinations."""
+    if not isinstance(pairs, (ODTable, _Flat)):
+        raise DataError(
+            "`pairs` must come from a builder such as `od.flat`, or be an ODTable, not a "
+            f"{type(pairs).__name__}."
+        )
+    if pairs._network is not None:
+        if snap is not None:
+            raise DataError(
+                "The pairs are a table between nodes, as `route` returns it: its ids are node "
+                "ids, so it takes no `snap`."
+            )
+        if pairs._network != net.fingerprint:
+            raise DataError("The pairs are between the nodes of another network than this one.")
+    orig_row, orig_nodes = _snapped(net, pairs.orig_ids, snap, "orig")
+    dest_col, dest_nodes = _snapped(net, pairs.dest_ids, snap, "dest")
+    orig_ids, dest_ids = net._node_id[orig_nodes], net._node_id[dest_nodes]
+    ineligible = orig_ids[~net._eligible[orig_nodes]]
+    if len(ineligible):
+        raise DataError(
+            f"{len(ineligible)} origin nodes are not eligible, so they cannot reach, or be "
+            f"reached from, most of the network: e.g. {list(ineligible[:3])}. Snap to the nodes "
+            "that are (node column `eligible`), or to a network without the others "
+            "(`Network.prune`)."
+        )
+    offsets, dest_pos = _merged(pairs, orig_row, dest_col, len(orig_ids), len(dest_ids))
+    # The snap as the node ids and which of them each place has. The table alone does not show it
+    # when two places swap their nodes.
+    routed_for = pairs._fingerprint, _hash(orig_ids, orig_row, dest_ids, dest_col)
+    table = ODTable(orig_ids, dest_ids, offsets, dest_pos, {}, net.fingerprint, routed_for)
+    return table, orig_nodes, dest_nodes
+
+
+def _merged(
+    pairs: ODTable | _Flat, orig_row: np.ndarray, dest_col: np.ndarray, n_rows: int, n_cols: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Offsets and destination positions of a table between nodes, from the pairs of places and
+    the row or column that each place has in it (-1: none)."""
+    origins = np.argsort(orig_row, kind="stable")[np.count_nonzero(orig_row < 0) :]
+    row = orig_row[origins]
+    # In chunks of about `_CHUNK` pairs, with all places of a row in one of them
+    chunk_of_row = np.cumsum(np.bincount(row, weights=pairs._sizes[origins])) // _CHUNK
+    cuts = np.flatnonzero(np.diff(chunk_of_row[row])) + 1
+    n_dests, parts = np.zeros(n_rows, np.int64), []
+    for some in np.split(origins, cuts):
+        sizes, dest = pairs._listed(some)
+        parts.append(_merge(orig_row[some], sizes, dest_col[dest], n_cols, n_dests))
+    return np.append(0, np.cumsum(n_dests)), np.concatenate(parts)
+
+
+@njit(cache=True)
+def _merge(row, sizes, dest, n_cols, n_dests):
+    """The destinations of each row, each of them once and in the order they first appear. The
+    places come row by row, `sizes` pairs each; `dest` is the column of each pair (-1: none).
+    Counts the destinations of a row in `n_dests`."""
+    last_row = np.full(n_cols, -1)  # the last row that each column was in
+    kept = np.empty(len(dest), np.int32)
+    n = first = 0
+    for i in range(len(row)):
+        for col in dest[first : first + sizes[i]]:
+            if col >= 0 and last_row[col] != row[i]:
+                last_row[col] = row[i]
+                kept[n] = col
+                n += 1
+                n_dests[row[i]] += 1
+        first += sizes[i]
+    return kept[:n].copy()
+
+
+def _hash(*parts: pd.Index | np.ndarray) -> str:
+    """A fingerprint of ids and arrays."""
+    digest = hashlib.blake2b(digest_size=16)
+    for part in parts:
+        if isinstance(part, pd.Index):
+            part = pd.util.hash_pandas_object(part, categorize=False).to_numpy()  # ids are unique
+        digest.update(f"{part.shape}".encode())
+        digest.update(np.ravel(part))
+    return digest.hexdigest()

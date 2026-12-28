@@ -15,10 +15,20 @@ changes may occur in 0.x releases.
   by position, and return a new network. Nodes are stored in an order that makes searches
   faster, so values are looked up by id; `fingerprint` identifies that order. The node column
   `eligible` marks the largest strongly connected component, `prune` drops the rest, and
-  `network.eligible_nodes` gives the component that is left when edges are closed. The routing
-  functions do not take a `Network` yet.
-- `import aperta as ap` alone now gives access to `ap.Network` and to the exceptions in
-  `ap.errors`.
+  `network.eligible_nodes` gives the component that is left when edges are closed.
+- `routing.route`: costs on a `Network` for pairs of places, on several threads, with an optional
+  cutoff. `snap=` gives the node of each place; places that share a node are searched once. The
+  result is a table between nodes, without the time between a place and its node. An `inf` edge
+  weight closes an edge; what cannot be reached is infinitely far.
+- `RouteFeature`: a network column to collect along each route with `route(..., features=[...])`,
+  as a sum, mean, minimum or maximum over its edges or over the nodes between its two ends. The
+  class of the same name in `utility` belongs to the 0.4 functions and stays until they go.
+- `ODTable` (module `od`): a table of origin-destination pairs with columns of values, stored
+  origin by origin. `ODTable.from_arrays` builds one from your own pairs, `filter` drops pairs.
+- `od.flat`: the pairs of two layers of places that are nearer than a radius in a straight line,
+  for `routing.route`. It lists its pairs only when they are needed.
+- `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
+  the modules `ap.od` and `ap.routing`, and the exceptions in `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 

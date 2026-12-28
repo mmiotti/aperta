@@ -1,5 +1,9 @@
 """
-Routing primitives over `networkx.Graph` (and its multi/directed variants).
+Routing: network costs, and what is collected along the routes.
+
+`route` computes them on a `Network`, for the pairs of a builder in `od`.
+
+The other functions work on a `networkx.Graph` (and its multi/directed variants).
 Two engines, picked by query shape:
 
   - **one-to-many / many-to-many**: scipy CSR Dijkstra (with optional cutoff).
@@ -29,15 +33,171 @@ parameters + graph into one object; for now, callers compose the pieces.
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 from typing import Callable, NamedTuple, TypeVar
 
 import networkx as nx
 import numpy as np
 import pandas as pd
 
+from aperta import _kernel
 from aperta.errors import DataError
+from aperta.network import Network
+from aperta.od import ODTable, _node_pairs
 from aperta.od_pairs import TieredODNodePairs, TieredODPairs
+
+# ---------------------------------------------------------------------------
+# Routing on a `Network`
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RouteFeature:
+    """A network column to reduce along each route, such as its length or its steepest edge.
+
+        RouteFeature("length")                              # meters traveled
+        RouteFeature("stress", agg="mean")                  # per meter traveled
+        RouteFeature("stress", agg="mean", weight="time")   # per second traveled
+        RouteFeature("signal", on="node")                   # signals passed on the way
+
+    Where there is nothing to reduce, a sum is 0 and a mean, minimum or maximum is missing (NaN):
+    on the route from a node to itself, for a feature of the nodes on a route of one edge, and
+    for a mean whose weights add up to 0.
+
+    Attributes:
+        column: The column, of numbers or booleans.
+        agg: "sum", "mean", "min" or "max".
+        on: "edge": the column is one of the edges, reduced over all edges of the route. "node":
+            it is one of the nodes, reduced over those between the two ends of the route.
+        weight: The edge column that weights a mean along edges. Nodes count equally.
+        name: Name of the result. None: the column's for a sum, else `<column>_<agg>`.
+    """
+
+    column: str
+    agg: str = "sum"
+    on: str = "edge"
+    weight: str = "length"
+    name: str | None = None
+
+    def __post_init__(self):
+        if self.agg not in _kernel._AGG or self.on not in ("edge", "node"):
+            raise DataError(
+                "`agg` must be sum, mean, min or max, and `on` edge or node: "
+                f"not {self.agg!r} on {self.on!r}."
+            )
+
+    @property
+    def _out(self) -> str:
+        default = self.column if self.agg == "sum" else f"{self.column}_{self.agg}"
+        return self.name or default
+
+    def _values(self, net: Network) -> _kernel.Feature:
+        """The columns this feature needs, in the form the kernel reads."""
+        is_weighted = self.agg == "mean" and self.on == "edge"
+        return _kernel.Feature(
+            net._numbers(self.column, "edges" if self.on == "edge" else "nodes"),
+            self.agg,
+            self.on,
+            weight=net._numbers(self.weight, "edges") if is_weighted else None,
+        )
+
+
+def route(
+    net: Network,
+    pairs,
+    *,
+    edge_weight,
+    snap=None,
+    cutoff: float | None = None,
+    features: Iterable[RouteFeature] = (),
+    out: str = "time_net",
+    threads: int | None = None,
+) -> ODTable:
+    """Costs on the network for pairs of places, and what is collected along the routes.
+
+    Routes run from node to node, so the result is a table between nodes. `snap` says which node
+    each place has. The table lists each origin node once, with every node that a pair of one of
+    its places leads to. Without a `snap`, its rows are the pairs, a repeated one once. The costs
+    are those on the network alone, without the ways between a place and its node.
+
+    **What is not routed.**
+
+    - An id that the snap or the network does not hold raises.
+    - A place without a node (a missing value in the snap) is not in the table.
+    - A node outside the network's node column `eligible` raises as an origin. As a destination
+      it is in the table, with a missing cost (NaN), and is not searched for.
+
+    That column does not depend on the weights, so a snap stays valid when they change, and a
+    closed edge never makes a route raise. A destination that no way leads to, or none within the
+    cutoff, has a cost of `inf`. Where the cost is missing or infinite, the features are missing.
+
+    **The way back.** The same pairs, routed on a network built with `u` and `v` swapped, give the
+    cost from each destination to its origin.
+
+    **Threads.** Calls on more than one thread queue at a lock and run one after the other: two at
+    once could end the process. The lock covers aperta's own calls only, not other numba code
+    that runs in parallel in the same process. Calls with `threads=1` take no lock and start no
+    thread, so they can run at the same time in several Python threads.
+
+    Args:
+        net: The network.
+        pairs: What to route: a pairs object, such as `od.flat` returns, or a table of your own
+            (`ODTable`), of which only the pairs are read. A table that `route` returned serves
+            for further routes on the same network, without a `snap`: its ids are node ids.
+        edge_weight: Name of an edge column, or one value per edge in the order of `net.edges`:
+            the cost of passing it, from 0 up. `inf` closes an edge.
+        snap: The node of each place: a Series of node ids indexed by the ids of the places, or a
+            table with a column `node_id` and that index. One that holds the places of both
+            layers, or a dict with one for each, keyed `orig` and `dest`. None: the ids of the
+            places are node ids.
+        cutoff: Highest cost to search to, inclusive. None: search until every destination that
+            can be reached is found.
+        features: What to collect along the routes, a column for each.
+        out: Name of the cost column.
+        threads: Threads to use; None: as many as numba does. The result does not depend on it.
+
+    Returns:
+        A table between nodes, with costs and features as float32. It keeps the fingerprints of
+        the network, the pairs and the snap it was routed for.
+
+    Raises:
+        DataError: on ids and origins that cannot be routed (above); on edge weights that are
+            negative or missing, or that add up to more than a float32 holds; on a feature whose
+            column is missing or holds text, and two columns of one name; on a cutoff below 0;
+            and on a table between nodes that comes with a `snap` or belongs to another network.
+    """
+    features = list(features)  # read more than once
+    for feature in features:
+        if not isinstance(feature, RouteFeature):
+            raise DataError(f"`features` takes RouteFeatures, not {feature!r}.")
+    names = [out, *(feature._out for feature in features)]
+    if len(set(names)) < len(names):
+        raise DataError(f"Two columns of the result would have the same name: {names}.")
+    # Read before the pairs are listed, which can take long: a wrong column raises at once
+    weight = net._edge_weight(edge_weight)
+    collected = [feature._values(net) for feature in features]
+
+    table, orig_nodes, dest_nodes = _node_pairs(net, pairs, snap)
+    is_eligible = net._eligible[dest_nodes][table.dest_pos]
+    searched = table if is_eligible.all() else table.filter(is_eligible)
+    found = _kernel.search(
+        net,
+        weight,
+        orig_nodes,
+        dest_nodes.astype(np.int32)[searched.dest_pos],  # one per pair, so int32
+        searched.offsets,
+        cutoff=cutoff,
+        features=collected,
+        threads=threads,
+    )
+    columns = dict(zip(names, [found.cost, *found.features]))
+    if searched is not table:
+        for name, values in columns.items():
+            columns[name] = np.full(len(is_eligible), np.nan, np.float32)
+            columns[name][is_eligible] = values
+    return replace(table, _columns=columns)
+
 
 # ---------------------------------------------------------------------------
 # Edge weighting

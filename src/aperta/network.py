@@ -162,10 +162,9 @@ class Network:
         )
 
     def __repr__(self) -> str:
-        crs = "no CRS" if self._crs is None else self._crs.to_string()
         return (
             f"Network: {len(self._node_id):,} nodes ({self._eligible.sum():,} eligible), "
-            f"{len(self._key):,} directed edges, {crs}\n"
+            f"{len(self._key):,} directed edges, {_crs_name(self._crs)}\n"
             f"  node columns: {', '.join(['eligible', *self._node_columns])}\n"
             f"  edge columns: {', '.join(self._edge_columns) or 'none'}"
         )
@@ -329,18 +328,22 @@ class Network:
             )
         _check_length(values, len(index), name, what)
 
+    def _numbers(self, name: str, what: str) -> np.ndarray:
+        """A column of the "nodes" or the "edges" as float64. Raises if there is none of that
+        name, or if it holds text."""
+        columns = self._node_columns if what == "nodes" else self._edge_columns
+        if name not in columns:
+            raise DataError(f"No {what[:-1]} column `{name}`; the network has {list(columns)}.")
+        return _as_numbers(columns[name], name)
+
     def _edge_weight(self, edge_weight) -> np.ndarray:
         """The weights a search uses, from an edge column's name or from one value per edge:
         float64, in the order of `edges`, `inf` for a closed edge."""
-        name = "edge_weight"
         if isinstance(edge_weight, str):
-            if edge_weight not in self._edge_columns:
-                raise DataError(
-                    f"No edge column `{edge_weight}`; the network has {list(self._edge_columns)}."
-                )
-            name, edge_weight = edge_weight, self._edge_columns[edge_weight]
-        self._check_order(edge_weight, name, "edges")
-        weight = _as_numbers(edge_weight, name)
+            weight = self._numbers(edge_weight, "edges")
+        else:
+            self._check_order(edge_weight, "edge_weight", "edges")
+            weight = _as_numbers(edge_weight, "edge_weight")
         invalid = ~(weight >= 0)
         if invalid.any():
             raise DataError(
@@ -408,13 +411,7 @@ def _node_index(node_id) -> pd.Index:
     kind = pd.api.types.infer_dtype(node_id, skipna=False)
     if kind not in ("integer", "string"):
         raise DataError(f"`node_id` must be all integers or all strings, not {kind}.")
-    nodes = pd.Index(node_id, name="node_id")
-    _check_none_missing(nodes, "node_id")
-    nodes = nodes.infer_objects()
-    if kind == "integer":  # a nullable type as the plain one, which `_positions` casts to
-        nodes = nodes.astype(getattr(nodes.dtype, "numpy_dtype", nodes.dtype))
-    if not nodes.is_unique:
-        raise DataError(f"`node_id` repeats ids, e.g. {list(nodes[nodes.duplicated()][:3])}.")
+    nodes = _unique_ids(pd.Index(node_id, name="node_id"), "node_id")
     if kind == "string":
         with_colon = nodes[nodes.str.contains(":", regex=False)]
         if len(with_colon):
@@ -423,6 +420,17 @@ def _node_index(node_id) -> pd.Index:
                 f"(`u:v:key`): {list(with_colon[:3])}."
             )
     return nodes
+
+
+def _unique_ids(ids: pd.Index, name: str) -> pd.Index:
+    """The ids in the form `_positions` searches; raises on ids missing or repeated."""
+    _check_none_missing(ids, name)
+    ids = ids.infer_objects()
+    if ids.dtype.kind in "iu":  # a nullable type as the plain one, which `_positions` casts to
+        ids = ids.astype(getattr(ids.dtype, "numpy_dtype", ids.dtype))
+    if not ids.is_unique:
+        raise DataError(f"`{name}` repeats ids, e.g. {list(ids[ids.duplicated()][:3])}.")
+    return ids
 
 
 def _check_none_missing(values: pd.Index, name: str) -> None:
@@ -436,7 +444,7 @@ def _check_none_missing(values: pd.Index, name: str) -> None:
         )
 
 
-def _positions(index: pd.Index, ids, what: str) -> np.ndarray:
+def _positions(index: pd.Index, ids, what: str, where: str = "the network") -> np.ndarray:
     """Position of each id in `index`; raises on ids that are not in it."""
     ids = pd.Index(ids)
     if isinstance(ids.dtype, pd.CategoricalDtype):  # as the values the categories stand for
@@ -449,7 +457,7 @@ def _positions(index: pd.Index, ids, what: str) -> np.ndarray:
     missing = ids[pos < 0]
     if len(missing):
         raise DataError(
-            f"{len(missing)} {what} ids not in the network, e.g. {list(missing[:3])}; its ids "
+            f"{len(missing)} {what} ids not in {where}, e.g. {list(missing[:3])}; its ids "
             f"look like {list(index[:3])}."
         )
     return pos
@@ -525,17 +533,46 @@ def _as_column(values, name: str) -> np.ndarray | pd.Categorical:
     raise DataError(f"Column `{name}` must hold numbers, booleans or strings.")
 
 
-def _as_numbers(values, name: str) -> np.ndarray:
-    """A column as float64; raises on strings and categories."""
+def _as_numbers(values, name: str, dtype: type | None = np.float64) -> np.ndarray:
+    """A copy of a column as `dtype` (None: as it is); raises on strings and categories."""
     column = _as_column(values, name)
     if isinstance(column, pd.Categorical):
         raise DataError(f"`{name}` holds text or categories, not numbers.")
-    return column.astype(np.float64)
+    return np.array(column, dtype)
+
+
+def _as_positions(values, size: int, name: str, dtype: type) -> np.ndarray:
+    """`values` as a new array of `dtype`; raises unless they are positions below `size`."""
+    values = np.asarray(values)
+    if values.shape == (0,):  # an empty list has no type of its own
+        return np.empty(0, dtype)
+    flat_integers = values.ndim == 1 and values.dtype.kind in "iu"
+    if not flat_integers or values.min() < 0 or values.max() >= size:
+        raise DataError(
+            f"`{name}` must be a flat array of positions: integers from 0 to {size - 1}."
+        )
+    return values.astype(dtype)
+
+
+def _as_offsets(offsets, n_origins: int, n_pairs: int) -> np.ndarray:
+    """`offsets` as a new array; raises unless they divide the pairs among the origins."""
+    offsets = _as_positions(offsets, n_pairs + 1, "offsets", np.int64)
+    fits = len(offsets) == n_origins + 1 and offsets[0] == 0 and offsets[-1] == n_pairs
+    if not fits or (np.diff(offsets) < 0).any():
+        raise DataError(
+            "`offsets` must have one value per origin and one more, rising from 0 to the "
+            "number of pairs."
+        )
+    return offsets
 
 
 def _check_length(values, n: int, name: str, what: str) -> None:
     if len(values) != n:
         raise DataError(f"`{name}` has {len(values)} values for {n} {what}.")
+
+
+def _crs_name(crs: pyproj.CRS | None) -> str:
+    return "no CRS" if crs is None else crs.to_string()
 
 
 def _adjacency(tail: np.ndarray, head: np.ndarray, n: int) -> csr_matrix:
