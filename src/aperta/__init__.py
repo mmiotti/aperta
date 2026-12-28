@@ -70,7 +70,7 @@ from importlib.metadata import version as _pkg_version
 from aperta import costs, errors, od, routing
 from aperta.network import Network
 from aperta.od import ODTable
-from aperta.routing import RouteFeature
+from aperta.routing import RouteFeature, RouteSet
 
 try:
     __version__ = _pkg_version("aperta")
@@ -102,6 +102,7 @@ __all__ = [
     "Network",
     "ODTable",
     "RouteFeature",
+    "RouteSet",
     "costs",
     "errors",
     "od",

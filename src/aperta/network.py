@@ -336,14 +336,17 @@ class Network:
             raise DataError(f"No {what[:-1]} column `{name}`; the network has {list(columns)}.")
         return _as_numbers(columns[name], name)
 
+    def _edge_values(self, values, name: str) -> np.ndarray:
+        """Numbers of the edges, from an edge column's name or from one value per edge: float64,
+        in the order of `edges`. `name` is what the caller calls them."""
+        if isinstance(values, str):
+            return self._numbers(values, "edges")
+        self._check_order(values, name, "edges")
+        return _as_numbers(values, name)
+
     def _edge_weight(self, edge_weight) -> np.ndarray:
-        """The weights a search uses, from an edge column's name or from one value per edge:
-        float64, in the order of `edges`, `inf` for a closed edge."""
-        if isinstance(edge_weight, str):
-            weight = self._numbers(edge_weight, "edges")
-        else:
-            self._check_order(edge_weight, "edge_weight", "edges")
-            weight = _as_numbers(edge_weight, "edge_weight")
+        """The weights a search uses, in the forms of `_edge_values`; `inf` for a closed edge."""
+        weight = self._edge_values(edge_weight, "edge_weight")
         invalid = ~(weight >= 0)
         if invalid.any():
             raise DataError(

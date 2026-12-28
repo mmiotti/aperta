@@ -1,7 +1,11 @@
 """
-Routing: network costs, and what is collected along the routes.
+Routing: network costs, what is collected along the routes, and the routes themselves.
 
-`route` computes them on a `Network`, for the pairs of a builder in `od`.
+Three functions work on a `Network`. They route alike and differ in what they take and return:
+
+  - `route`: a table of costs between nodes, for the pairs of a builder in `od`.
+  - `one_to_one`: a row of costs for each pair of nodes in two lists, such as trips.
+  - `route_set`: the edges of each route, as a `RouteSet`, for a table of trips or of pairs.
 
 The other functions work on a `networkx.Graph` (and its multi/directed variants).
 Two engines, picked by query shape:
@@ -45,8 +49,18 @@ import pandas as pd
 
 from aperta import _kernel
 from aperta.errors import DataError
-from aperta.network import Network
-from aperta.od import ODTable, _AllReached, _check_size, _merged, _node_layers
+from aperta.network import Network, _as_numbers, _check_length
+from aperta.od import (
+    ODTable,
+    _add_by_row,
+    _AllReached,
+    _check_size,
+    _merged,
+    _node_layers,
+    _node_pairs,
+    _rows_of,
+    _sum_by_row,
+)
 from aperta.od_pairs import TieredODNodePairs, TieredODPairs
 
 # ---------------------------------------------------------------------------
@@ -193,20 +207,7 @@ def route(
             and on none for `od.all_reached`; on a table between nodes that comes with a `snap`
             or belongs to another network; and on more pairs than `max_pairs`.
     """
-    features = list(features)  # read more than once
-    for feature in features:
-        if not isinstance(feature, RouteFeature):
-            raise DataError(f"`features` takes RouteFeatures, not {feature!r}.")
-    names = [out, *(feature._out for feature in features)]
-    if len(set(names)) < len(names):
-        raise DataError(f"Two columns of the result would have the same name: {names}.")
-    # Read before the pairs are listed, which can take long: a wrong column raises at once
-    weight = net._edge_weight(edge_weight)
-    collected = [feature._values(net) for feature in features]
-    search = partial(
-        _kernel.search, net, weight, cutoff=cutoff, features=collected, threads=threads
-    )
-
+    names, search = _prepared(net, edge_weight, features, out, cutoff=cutoff, threads=threads)
     pair_size = 4 + 4 * len(names)  # bytes: the destination, and a float32 for each column
     table, orig_nodes, dest_nodes, orig_row, dest_col = _node_layers(net, pairs, snap)
     is_eligible = net._eligible[dest_nodes]
@@ -233,6 +234,24 @@ def route(
             columns[name] = np.full(len(is_eligible), np.nan, np.float32)
             columns[name][is_eligible] = values
     return replace(table, _columns=columns)
+
+
+def _prepared(
+    net: Network, edge_weight, features: Iterable[RouteFeature], out: str, **kwargs
+) -> tuple[list[str], Callable[..., _kernel.Found]]:
+    """The names of the columns a route returns, that of the cost first, and the search that finds
+    their values. It has read the network's columns, so a wrong one raises here: before the pairs
+    are listed, which can take long."""
+    features = list(features)  # read more than once
+    for feature in features:
+        if not isinstance(feature, RouteFeature):
+            raise DataError(f"`features` takes RouteFeatures, not {feature!r}.")
+    names = [out, *(feature._out for feature in features)]
+    if len(set(names)) < len(names):
+        raise DataError(f"Two columns of the result would have the same name: {names}.")
+    weight = net._edge_weight(edge_weight)
+    collected = [feature._values(net) for feature in features]
+    return names, partial(_kernel.search, net, weight, features=collected, **kwargs)
 
 
 def _all_reached(
@@ -311,6 +330,159 @@ def _check_estimate(
     advice = f"The routes would take {takes}. {_REACH_LESS}"
     _check_size(n_pairs, max_pairs, pair_size, "about ", advice)
     logging.info(f"Routing about {n_pairs:,.0f} pairs, which takes {takes}.")
+
+
+def one_to_one(
+    net: Network,
+    orig,
+    dest,
+    *,
+    edge_weight,
+    features: Iterable[RouteFeature] = (),
+    out: str = "time_net",
+    threads: int | None = None,
+) -> pd.DataFrame:
+    """Costs on the network for single pairs of nodes, such as trips, and what is collected along
+    their routes: a row for each pair, in their order.
+
+    The i-th origin goes with the i-th destination, whatever the index of a Series. A pair can be
+    there twice, and there is one search per distinct origin.
+
+    What is not routed is as in `route`: a node that the network does not hold raises, and so does
+    an origin that is not eligible. A pair with a missing node (None or NaN), or to a destination
+    that is not eligible, has a missing cost (NaN); one without a way has a cost of `inf`. Either
+    way, its features are missing.
+
+    Args:
+        net: The network.
+        orig, dest: Node ids, as many origins as destinations. For trips between places, the
+            nodes come from their snap: `trips["orig"].map(nodes)` keeps the index of the trips.
+        edge_weight, features, out, threads: As in `route`.
+
+    Returns:
+        A table with the cost and a column for each feature, as float32. Its index is that of
+        `orig` if this is a Series, else the row number.
+
+    Raises:
+        DataError: on two inputs of unequal length, on nodes that cannot be routed (above), and on
+            edge weights and features as in `route`.
+    """
+    _check_length(dest, len(orig), "dest", "origins")
+    names, search = _prepared(net, edge_weight, features, out, threads=threads)
+    trips = pd.DataFrame({"orig": pd.Index(orig), "dest": pd.Index(dest)}, copy=False)
+    *node_pairs, of_row = _node_pairs(net, trips, snap=None)
+    found = search(*node_pairs)
+    table = pd.DataFrame(dict(zip(names, [found.cost, *found.features])))
+    index = orig.index if isinstance(orig, pd.Series) else range(len(orig))
+    # A row that is not searched asks for a pair after the last one, so its values are missing
+    return table.reindex(of_row).set_axis(index)
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class RouteSet:
+    """The routes of single pairs, each as the edges it passes. `route_set` returns one.
+
+    There is one route per pair, in the order of the pairs. The edges of the i-th route, from its
+    origin to its destination, are rows of `Network.edges`:
+
+        edges = routes.edges[routes.offsets[i] : routes.offsets[i + 1]]
+        net.edges.iloc[edges]
+
+    A route set belongs to the network it was routed on, and it does not change: its arrays are
+    read-only. The class follows the one of the same name in bluecity-viz.
+
+    Attributes:
+        edges: The edges of all routes, one route after the other.
+        offsets: Where each route starts in `edges`, and at last where they end.
+        found: Whether the pair has a route. One without has no edges, and neither has the route
+            from a node to itself.
+    """
+
+    edges: np.ndarray
+    offsets: np.ndarray
+    found: np.ndarray
+    _net: Network
+
+    def __post_init__(self):
+        for array in (self.edges, self.offsets, self.found):
+            array.flags.writeable = False
+
+    def __repr__(self) -> str:
+        return (
+            f"RouteSet: {len(self.found):,} pairs, {self.found.sum():,} of them with a route, "
+            f"over {len(self.edges):,} edges in all"
+        )
+
+    def edge_counts(self, weight=None) -> pd.Series:
+        """The number of routes over each edge, or the trips on it.
+
+        Args:
+            weight: One number per pair, in their order: how many trips it stands for. None: each
+                counts once. That of a pair without a route counts nowhere.
+
+        Returns:
+            A Series on the index of `Network.edges`.
+        """
+        if weight is None:
+            weight = np.ones(len(self.found), np.int64)
+        else:
+            _check_length(weight, len(self.found), "weight", "pairs")
+            weight = _as_numbers(weight, "weight")
+        return pd.Series(_add_by_row(self.offsets, self.edges, weight, len(self._net._key)))
+
+    def sum_over(self, values) -> np.ndarray:
+        """The sum of a value of the edges along each route, such as its length.
+
+        It equals the sum that `route` and `one_to_one` collect along the same route, which they
+        round to float32.
+
+        Args:
+            values: Name of an edge column, or one value per edge in the order of `Network.edges`.
+                A name is read from the network that the routes were found on, as it was then.
+                The values of a column that `Network.with_edge_columns` has added or replaced
+                since go in themselves, as `net.edges[name]` of the new network.
+
+        Returns:
+            One number per pair, in their order: 0 for the route from a node to itself, and
+            missing (NaN) without a route.
+        """
+        total = _sum_by_row(self.offsets, self.edges, self._net._edge_values(values, "values"))
+        total[~self.found] = np.nan
+        return total
+
+
+def route_set(
+    net: Network, pairs, *, edge_weight, snap=None, threads: int | None = None
+) -> RouteSet:
+    """The routes themselves, for single pairs of places: one for each row of a table.
+
+    They are the routes that `route` and `one_to_one` go by. To add something up along each route,
+    use the features of these two: they do not write the routes out. Written out, a route takes 4
+    bytes for each of its edges, and twice that while the set is built. No limit guards the size
+    of the set, as `max_pairs` does in `route`.
+
+    What is not routed is as in `route`: an id that the snap or the network does not hold raises,
+    and so does an origin whose node is not eligible. A pair has no route (`RouteSet.found`) if
+    one of its ids is missing or its place has no node, if the node of its destination is not
+    eligible, or if there is no way.
+
+    Args:
+        net: The network.
+        pairs: A table of trips with the columns `orig` and `dest`, in any order, where a pair
+            can be there twice; or an `ODTable`, such as `route` and `costs.door_to_door` return.
+        edge_weight, snap, threads: As in `route`.
+
+    Raises:
+        DataError: on ids and origins that cannot be routed (above), on edge weights as in
+            `route`, on a table between nodes that comes with a `snap` or belongs to another
+            network, and on pairs without rows, such as those of `od.flat`.
+    """
+    *node_pairs, of_row = _node_pairs(net, pairs, snap)
+    edges, offsets, found = _kernel.routes(net, edge_weight, *node_pairs, threads=threads)
+    # After the last pair, an empty route for the rows that are not searched
+    offsets, found = np.append(offsets, offsets[-1]), np.append(found, False)
+    offsets, edges = _rows_of(offsets, edges, of_row)
+    return RouteSet(edges, offsets, found[of_row], net)
 
 
 # ---------------------------------------------------------------------------

@@ -173,10 +173,8 @@ class ODTable:
     def _listed(self, origins: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The pairs of some origins, one origin after the other: their number per origin, and
         the position of each one's destination."""
-        sizes = self._sizes[origins]
-        starts = np.cumsum(sizes) - sizes  # of each origin, in the result
-        rows = np.repeat(self.offsets[origins] - starts, sizes) + np.arange(sizes.sum())
-        return sizes, self.dest_pos[rows]
+        offsets, dest_pos = _rows_of(self.offsets, self.dest_pos, origins)
+        return np.diff(offsets), dest_pos
 
     @cached_property
     def _fingerprint(self) -> str:
@@ -386,13 +384,38 @@ class _Joined:
 
 
 @njit(cache=True)
-def _sum_by_row(offsets, dest_pos, value):
-    """For each row of a table, the sum of a value that its destinations have."""
-    total = np.zeros(len(offsets) - 1, np.int64)
+def _sum_by_row(offsets, pos, value):
+    """For each row of a ragged array of positions, the sum of a value that is given by position:
+    of a table, the destinations of each origin; of a route set, the edges of each route."""
+    total = np.zeros(len(offsets) - 1, value.dtype)
     for i in range(len(total)):
-        for j in dest_pos[offsets[i] : offsets[i + 1]]:
+        for j in pos[offsets[i] : offsets[i + 1]]:
             total[i] += value[j]
     return total
+
+
+@njit(cache=True)
+def _add_by_row(offsets, pos, value, size):
+    """The reverse of `_sum_by_row`: for each of `size` positions, the sum of a value that the
+    rows have, over the rows it is in."""
+    total = np.zeros(size, value.dtype)
+    for i in range(len(value)):
+        for j in pos[offsets[i] : offsets[i + 1]]:
+            total[j] += value[i]
+    return total
+
+
+@njit(cache=True)
+def _rows_of(offsets, pos, rows):
+    """Some rows of a ragged array, in the order of `rows`, which can repeat: as offsets and
+    positions, like those it is taken from."""
+    taken = np.zeros(len(rows) + 1, np.int64)
+    for i in range(len(rows)):
+        taken[i + 1] = taken[i] + offsets[rows[i] + 1] - offsets[rows[i]]
+    out = np.empty(taken[-1], pos.dtype)
+    for i in range(len(rows)):
+        out[taken[i] : taken[i + 1]] = pos[offsets[rows[i]] : offsets[rows[i] + 1]]
+    return taken, out
 
 
 @njit(cache=True)
@@ -498,25 +521,24 @@ def _snapped(
     return number, _positions(node_ids, nodes, "node", where)
 
 
-def _node_layers(
-    net: Network, pairs: _Pairs, snap
-) -> tuple[ODTable, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """The table between nodes that a route fills: each node of the two layers once, and no pairs
-    or columns yet. With it, the positions in `net` of its origins and of its destinations, and
-    the row and the column that each place has in it (-1: a place without a node)."""
-    _check_pairs(pairs)
-    if pairs._network is not None:
+def _nodes_of(
+    net: Network, orig_ids: pd.Index, dest_ids: pd.Index, snap, network: str | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The nodes of two layers: what `_snapped` returns for the origins, then for the
+    destinations. `network` is the fingerprint that a table between nodes records, else None.
+    Raises on an origin node that is not eligible, and on a table between nodes that comes with a
+    snap or belongs to another network."""
+    if network is not None:
         if snap is not None:
             raise DataError(
                 "The pairs are a table between nodes, as `route` returns it: its ids are node "
                 "ids, so it takes no `snap`."
             )
-        if pairs._network != net.fingerprint:
+        if network != net.fingerprint:
             raise DataError("The pairs are between the nodes of another network than this one.")
-    orig_row, orig_nodes = _snapped(net._node_id, pairs.orig_ids, snap, "orig")
-    dest_col, dest_nodes = _snapped(net._node_id, pairs.dest_ids, snap, "dest")
-    orig_ids, dest_ids = net._node_id[orig_nodes], net._node_id[dest_nodes]
-    ineligible = orig_ids[~net._eligible[orig_nodes]]
+    orig_row, orig_nodes = _snapped(net._node_id, orig_ids, snap, "orig")
+    dest_col, dest_nodes = _snapped(net._node_id, dest_ids, snap, "dest")
+    ineligible = net._node_id[orig_nodes[~net._eligible[orig_nodes]]]
     if len(ineligible):
         raise DataError(
             f"{len(ineligible)} origin nodes are not eligible, so they cannot reach, or be "
@@ -524,6 +546,56 @@ def _node_layers(
             "that are (node column `eligible`), or to a network without the others "
             "(`Network.prune`)."
         )
+    return orig_row, orig_nodes, dest_col, dest_nodes
+
+
+def _node_pairs(
+    net: Network, pairs: ODTable | pd.DataFrame, snap
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The pairs of nodes behind the rows of a table, each of them once: origins, targets and
+    offsets, as the kernel takes them. Then, for each row, the number of its pair. A row that is
+    not searched, since a place has no node or the destination is not eligible, has the number
+    after the last pair.
+
+    The table is an `ODTable`, or one of trips with the columns `orig` and `dest`, in any order
+    and with repeated rows."""
+    if isinstance(pairs, ODTable):
+        orig_ids, dest_ids, network = pairs.orig_ids, pairs.dest_ids, pairs._network
+        orig, dest = np.repeat(np.arange(len(orig_ids)), pairs._sizes), pairs.dest_pos
+    elif isinstance(pairs, pd.DataFrame) and {"orig", "dest"} <= set(pairs):
+        orig, orig_ids = pd.factorize(pairs["orig"])
+        dest, dest_ids = pd.factorize(pairs["dest"])
+        network = None
+    else:
+        raise DataError(
+            "The routes of single pairs need a table with a row for each: one with the columns "
+            "`orig` and `dest`, or an ODTable, such as `route` and `costs.door_to_door` return."
+        )
+    orig_row, orig_nodes, dest_col, dest_nodes = _nodes_of(net, orig_ids, dest_ids, snap, network)
+    # The node of each row's two places. A missing id has the number -1, which finds the -1 at the
+    # end: that of a place without a node
+    orig, dest = np.append(orig_row, -1)[orig], np.append(dest_col, -1)[dest]
+    is_searched = (orig >= 0) & np.append(net._eligible[dest_nodes], False)[dest]
+    n_dests = len(dest_nodes)
+    number = orig[is_searched] * n_dests + dest[is_searched]  # by origin, then by destination
+    distinct, number = np.unique(number, return_inverse=True)
+    of_row = np.full(len(orig), len(distinct))
+    of_row[is_searched] = number
+    offsets = np.searchsorted(distinct, np.arange(len(orig_nodes) + 1) * n_dests)
+    return orig_nodes, dest_nodes[distinct % n_dests], offsets, of_row
+
+
+def _node_layers(
+    net: Network, pairs: _Pairs, snap
+) -> tuple[ODTable, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The table between nodes that a route fills: each node of the two layers once, and no pairs
+    or columns yet. With it, the positions in `net` of its origins and of its destinations, and
+    the row and the column that each place has in it (-1: a place without a node)."""
+    _check_pairs(pairs)
+    orig_row, orig_nodes, dest_col, dest_nodes = _nodes_of(
+        net, pairs.orig_ids, pairs.dest_ids, snap, pairs._network
+    )
+    orig_ids, dest_ids = net._node_id[orig_nodes], net._node_id[dest_nodes]
     # The snap as the node ids and which of them each place has. The table alone does not show it
     # when two places swap their nodes. Pairs that are themselves a routed table have the same
     # rows as this one, so what those were listed for holds here too.

@@ -899,7 +899,10 @@ class CallTests(unittest.TestCase):
     def test_one_thread_starts_no_other(self):
         # Nor does listing the pairs: a server answers each request on a thread of its own
         for pairs in (ap.od.flat(self.homes, self.homes, 400), ap.od.all_reached(self.homes)):
-            with mock.patch("threading.Thread.start", side_effect=AssertionError("a new thread")):
+            with (
+                mock.patch("threading.Thread.start", side_effect=AssertionError("a new thread")),
+                mock.patch.object(_kernel, "_parallel", side_effect=AssertionError("many threads")),
+            ):
                 route(
                     self.net,
                     pairs,

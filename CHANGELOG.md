@@ -37,8 +37,15 @@ changes may occur in 0.x releases.
 - `max_pairs` in `routing.route` and `costs.door_to_door`: a result with more pairs raises before
   it fills the memory (default: 1e9 pairs, about 8 GB). For `od.all_reached`, the number of pairs
   and the time are estimated from a sample of the origins before a large run.
+- `routing.one_to_one`: costs and route features for single pairs of nodes, such as trips, with a
+  row for each pair in their order, those without a way included. It searches once per distinct
+  origin.
+- `routing.route_set` and `RouteSet`: the routes themselves, as the edges each of them passes, for
+  every row of a table of trips or of an `ODTable`. `RouteSet.edge_counts` counts the routes, or
+  the trips, on every edge; `RouteSet.sum_over` adds up a value of the edges along each route.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
-  the modules `ap.od`, `ap.routing` and `ap.costs`, and the exceptions in `ap.errors`.
+  `ap.RouteSet`, the modules `ap.od`, `ap.routing` and `ap.costs`, and the exceptions in
+  `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 
