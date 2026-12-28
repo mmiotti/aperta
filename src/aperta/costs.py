@@ -9,8 +9,16 @@ import pandas as pd
 from numba import njit
 
 from aperta.errors import DataError
-from aperta.network import _as_numbers, _positions, _unique_ids
-from aperta.od import ODTable, _access_points, _AllReached, _check_size, _chunks, _Joined
+from aperta.network import _as_numbers, _positions
+from aperta.od import (
+    ODTable,
+    _access_points,
+    _AllReached,
+    _check_size,
+    _chunks,
+    _Joined,
+    _place_ids,
+)
 
 
 def door_to_door(
@@ -132,13 +140,8 @@ def _overhead(values: pd.Series | None, ids: pd.Index, name: str) -> np.ndarray:
     """The overhead of each place of a layer; 0 if there are no `values`."""
     if values is None:
         return np.zeros(len(ids))
-    if not isinstance(values, pd.Series):
-        raise DataError(
-            f"`{name}` must be a Series indexed by the ids of the places, not a "
-            f"{type(values).__name__}."
-        )
-    places = _unique_ids(values.index, name)
-    return _as_numbers(values.iloc[_positions(places, ids, "place", f"`{name}`")], name)
+    pos = _positions(_place_ids(values, name), ids, "place", f"`{name}`")
+    return _as_numbers(values.iloc[pos], name)
 
 
 @njit(cache=True)

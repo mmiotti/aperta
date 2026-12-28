@@ -471,6 +471,16 @@ def _layer_ids(layer: pd.DataFrame | pd.Series, end: str) -> pd.Index:
     return _unique_ids(pd.Index(layer.index, copy=True), end)
 
 
+def _place_ids(values: pd.Series, name: str) -> pd.Index:
+    """The ids of the places that a Series has a value for."""
+    if not isinstance(values, pd.Series):
+        raise DataError(
+            f"`{name}` must be a Series indexed by the ids of the places, not a "
+            f"{type(values).__name__}."
+        )
+    return _unique_ids(values.index, name)
+
+
 def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
     """Ids and coordinates (one row per place) of a layer."""
     if not isinstance(layer, (gpd.GeoDataFrame, gpd.GeoSeries)):

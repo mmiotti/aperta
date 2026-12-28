@@ -45,9 +45,18 @@ changes may occur in 0.x releases.
   the trips, on every edge; `RouteSet.sum_over` adds up a value of the edges along each route.
   Routes with more edges in total than `max_edges` raise before they fill the memory (default:
   1e9 edges, 4 GB, and twice that while the set is built).
+- `flows.sample_origins` and `flows.sample_destinations` (module `flows`): a sample of trips, with
+  a row for each trip and the number of trips it stands for. Origins are drawn before routing, and
+  destinations so that the costs of the trips follow bins of observed ones. An origin without a
+  destination in a bin sends those trips to the next longer bin that has one; the share of the
+  bins beyond its reach leaves through the weights. The 0.4 sampling spread both over all other
+  bins, which made trips too short where the reach was cut.
+- `flows.move_destinations`: elastic demand. When the costs change, each trip of a sample keeps its
+  destination or moves to one that has become more likely, with no more moves than needed. Trips
+  of an origin that reaches nothing anymore are dropped.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
-  `ap.RouteSet`, the modules `ap.od`, `ap.routing` and `ap.costs`, and the exceptions in
-  `ap.errors`.
+  `ap.RouteSet`, the modules `ap.od`, `ap.routing`, `ap.costs` and `ap.flows`, and the exceptions
+  in `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 

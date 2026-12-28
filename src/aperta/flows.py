@@ -1,0 +1,391 @@
+"""Traffic flows: a sample of the trips between places, and how it changes with the network.
+
+`sample_origins` draws where trips start, `sample_destinations` where they go, and
+`move_destinations` which of them go elsewhere when the costs change:
+
+    origins = flows.sample_origins(places["trips"], 10_000, seed=1)
+    pairs = od.all_reached(places.loc[origins["orig"].unique()], places)
+    ...  # `routing.route` and `costs.door_to_door`, which give `table`
+    demand = {"dest_weight": places["attraction"], "bins": bins, "seed": 1}
+    trips = flows.sample_destinations(table, "time_gross", origins=origins, **demand)
+    trips_closed = flows.move_destinations(trips, table, table_closed, "time_gross", **demand)
+
+**The sample** is a plain table with a row for each trip drawn: `orig`, `dest` and `weight`, the
+number of trips it stands for. A pair that is drawn twice has two rows. Samples drawn at different
+rates, say more densely in a study area than around it, can be put into one table.
+
+**Bins of observed costs.** Trips are drawn so that their costs follow observed ones, such as the
+travel times of a survey. `bins` are the edges of intervals that hold equally many of the observed
+trips: `np.quantile(times, np.linspace(0, 1, 26))` gives 25 of them. Each is as likely as the
+others, and within it a destination is drawn in proportion to its weight. A bin starts at its
+lower edge and ends below its upper one. Destinations outside of all bins are never drawn.
+
+**Bins without a destination.** An origin may have no destination with a weight in a bin. How far
+it reaches decides what happens to the trips that belong there:
+
+- If a longer bin has one, they go to the next that does. Such a bin lies nearer than the first
+  destination, for example, or between two equal edges, where it is empty for everyone.
+- If no longer bin has one, there is nowhere for them to go, and they leave the sample. The other
+  trips of the origin are drawn from the bins it reaches, and their weight is lower by the share
+  that left. If the last two edges are equal, as with observed costs that are capped, this takes
+  the share of that bin from every origin.
+
+What left is the weight of the origin draws less that of their trips.
+
+**Trips within a place.** A place that the table lists as a destination of its own can be drawn as
+one, if the cost of that pair lies in a bin. `ODTable.filter` drops such pairs.
+
+**Random numbers.** Each of the three functions has a random stream of its own, so one seed can go
+to all of them. Two calls of the same function with one seed use the same numbers: draws that are
+to be independent, such as the origins of an area and of its surroundings, need two seeds. What a
+row draws depends on the seed and the row's position, not on the rows after it.
+"""
+
+from typing import NamedTuple
+
+import numpy as np
+import pandas as pd
+from numba import njit
+
+from aperta.errors import DataError
+from aperta.network import _as_numbers, _positions
+from aperta.od import ODTable, _place_ids
+
+# The random stream of each function
+_ORIGINS, _DESTINATIONS, _MOVES = 0, 1, 2
+
+
+def sample_origins(orig_weight: pd.Series, n: int, *, seed: int) -> pd.DataFrame:
+    """Draw the origins of a sample of trips, each place in proportion to its weight.
+
+    This comes before routing, which is needed from the drawn places only:
+    `places.loc[origins["orig"].unique()]`.
+
+    Args:
+        orig_weight: The trips that start at each place, say in a day: a Series indexed by the ids
+            of the places.
+        n: Number of draws.
+        seed: A whole number from 0 up (see the module on random numbers).
+
+    Returns:
+        A table with a row for each draw, in the order drawn: `orig`, the place, and `weight`, the
+        trips that the draw stands for, which is the sum of `orig_weight` over `n`. A place that
+        is drawn twice has two rows. The first k rows are a smaller sample, once their weights are
+        multiplied by n / k.
+
+    Raises:
+        DataError: on weights that are negative, missing, infinite or all 0; on ids that are
+            repeated or missing; on an `n` below 1; and on a `seed` that is not a whole number
+            from 0 up.
+    """
+    ids = _place_ids(orig_weight, "orig_weight")
+    cumulative = np.cumsum(_as_weights(orig_weight, "orig_weight", ids))
+    if not (len(ids) and cumulative[-1] > 0):
+        raise DataError("`orig_weight` has no place with a weight above 0.")
+    _check_count(n, "n")
+    drawn = ids[_drawn(cumulative, _random(seed, _ORIGINS, n))]
+    return pd.DataFrame({"orig": drawn, "weight": cumulative[-1] / n})
+
+
+def sample_destinations(
+    table: ODTable,
+    column: str,
+    *,
+    origins: pd.DataFrame,
+    dest_weight: pd.Series,
+    bins,
+    n_dest: int = 1,
+    seed: int,
+) -> pd.DataFrame:
+    """Draw destinations for the origins of a sample, so that the costs of the trips follow bins
+    of observed ones (see the module).
+
+    Args:
+        table: Costs between places, such as `costs.door_to_door` returns, with the pairs of every
+            origin drawn. A pair that it does not hold, or whose cost is missing or infinite, is
+            not drawn.
+        column: The column of `table` with the costs. They must be of the kind that `bins` were
+            observed for: surveyed travel times are mostly from door to door.
+        origins: The origin draws: what `sample_origins` returned, or several of its tables in
+            one.
+        dest_weight: The weight of each place as a destination, such as its jobs or shops: a
+            Series indexed by the ids of the places. It can hold more places than the table does.
+        bins: The edges of the bins, each at or above the one before, in the unit of the costs.
+            The last one can be `inf`.
+        n_dest: Number of trips drawn for each origin draw.
+        seed: A whole number from 0 up (see the module on random numbers).
+
+    Returns:
+        A table with a row for each trip: `orig`, `dest` and `weight`, that of the origin draw
+        over `n_dest`, times the share of the bins up to the last one that the origin reaches. The
+        trips of an origin draw follow each other, in the order of the draws. An origin draw that
+        reaches no bin has no trips.
+
+        On the first k rows of `origins`, the function returns the same trips for them as on all
+        rows. If one `sample_origins` call drew all n rows, these are a smaller sample, once their
+        weights are multiplied by n / k. Several tables in one are cut and scaled one by one.
+
+    Raises:
+        DataError: on an origin that is not in the table, or a destination of the table that is
+            not in `dest_weight`; on weights that are negative, missing or infinite; on `bins`
+            that fall, or fewer than two edges; on an `n_dest` below 1; on a `seed` that is not a
+            whole number from 0 up; and where the table lists a pair of one of the origins twice.
+    """
+    _check_columns(origins, "origins", ["orig", "weight"])
+    _check_count(n_dest, "n_dest")
+    edges = _as_bins(bins)
+    row = _positions(table.orig_ids, origins["orig"], "origin", "the table")
+    weight = _as_weights(origins["weight"], 'origins["weight"]', origins["orig"])
+    rows, first, members = _grouped(row)
+    u = _random(seed, _DESTINATIONS, (len(row), n_dest))
+    pos, reach = _draw(_read(table, column, rows, dest_weight), first, members, edges, u)
+    draw = np.flatnonzero(reach).repeat(n_dest)  # the origin draw of each trip
+    return pd.DataFrame(
+        {
+            "orig": table.orig_ids[row[draw]],
+            "dest": table.dest_ids[pos[reach > 0].ravel()],
+            "weight": weight[draw] * (reach[draw] / (len(edges) - 1)) / n_dest,
+        }
+    )
+
+
+def move_destinations(
+    trips: pd.DataFrame,
+    base: ODTable,
+    scenario: ODTable,
+    column: str,
+    *,
+    dest_weight: pd.Series,
+    bins,
+    seed: int,
+) -> pd.DataFrame:
+    """Let trips react to a change of the costs: each keeps its destination or moves to another.
+
+    The result is a sample for the costs of the scenario, with as few changes as there can be. For
+    each origin, `sample_destinations` gives every destination a probability, before the change
+    and after it. A trip whose destination has become less likely keeps it with the chance new
+    over old probability. Otherwise it moves to a destination that has become more likely, in
+    proportion to what these have gained. All other trips stay as they are. This keep-or-move rule
+    follows the one of bluecity-viz.
+
+    An origin can come to reach fewer bins, or more. This changes the weight of its trips, as in
+    `sample_destinations`. The trips of an origin that reaches no bin anymore are dropped. One that
+    is cut off may still reach itself (see the module on trips within a place): then its trips
+    stay there. An origin without trips gets none, even if it now reaches a bin. What left is the
+    difference between `trips` and the result, in rows and in weight.
+
+    Args:
+        trips: The sample: what `sample_destinations` returned for `base`, or a part of it.
+        base: The costs between places that `trips` were drawn on.
+        scenario: The costs after the change. Places are matched by their ids, and the table can
+            hold other pairs than `base`, as with the pairs of `od.all_reached`.
+        column: The column with the costs, in both tables.
+        dest_weight, bins: Those that `trips` were drawn with.
+        seed: A whole number from 0 up (see the module on random numbers). To change trips twice in
+            a row, take two seeds.
+
+    Returns:
+        `trips` with new values in `dest` and `weight`, without the rows that were dropped. The
+        others keep their order, their index and their other columns.
+
+    Raises:
+        DataError: on an origin that is not in both tables; on a trip that cannot have been drawn
+            on `base`, since its destination has no probability there; and on weights, bins,
+            tables and a seed as in `sample_destinations`.
+    """
+    _check_columns(trips, "trips", ["orig", "dest", "weight"])
+    edges = _as_bins(bins)
+    row = _positions(base.orig_ids, trips["orig"], "origin", "`base`")
+    weight = _as_weights(trips["weight"], 'trips["weight"]', trips["orig"])
+    rows, first, members = _grouped(row)
+    u = _random(seed, _MOVES, (len(trips), 2))
+    rows_after = _positions(scenario.orig_ids, base.orig_ids[rows], "origin", "`scenario`")
+    places = _place_ids(dest_weight, "dest_weight")
+    pos, factor = _keep_or_move(
+        _positions(places, trips["dest"], "destination", "`dest_weight`"),
+        len(places),
+        _read(base, column, rows, dest_weight),
+        _read(scenario, column, rows_after, dest_weight),
+        first,
+        members,
+        edges,
+        u,
+    )
+    impossible = np.isnan(factor)
+    if impossible.any():
+        one = trips[impossible].iloc[0]
+        raise DataError(
+            f"{impossible.sum()} trips cannot have been drawn on `base`, where their destination "
+            f"has no probability, e.g. {one['orig']!r} to {one['dest']!r}. Pass the table, the "
+            "`dest_weight` and the `bins` that the trips were drawn with."
+        )
+    dest, moves = trips["dest"].copy(), pos >= 0
+    dest.iloc[moves] = scenario.dest_ids[pos[moves]].to_numpy()
+    return trips.assign(dest=dest, weight=weight * factor)[factor > 0]
+
+
+class _Rows(NamedTuple):
+    """Some rows of a table, one for each of the origins at hand, as the compiled code reads
+    them."""
+
+    row: np.ndarray
+    offsets: np.ndarray
+    dest_pos: np.ndarray
+    cost: np.ndarray
+    place: np.ndarray  # of each destination, its position in `dest_weight`
+    weight: np.ndarray  # of each destination
+
+
+def _read(table: ODTable, column: str, rows: np.ndarray, dest_weight: pd.Series) -> _Rows:
+    """Reads the rows of a table; raises if one of them lists a destination twice."""
+    places = _place_ids(dest_weight, "dest_weight")
+    place = _positions(places, table.dest_ids, "destination", "`dest_weight`")
+    weight = _as_weights(dest_weight.iloc[place], "dest_weight", table.dest_ids)
+    if _repeats(rows, table.offsets, table.dest_pos, len(table.dest_ids)):
+        raise DataError(
+            "The table lists a pair of places more than once, which would make it more likely. "
+            "Keep one row of each."
+        )
+    return _Rows(rows, table.offsets, table.dest_pos, table[column], place, weight)
+
+
+def _grouped(row: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The distinct values of `row`, and where they are: the i-th of them at the positions
+    `members[first[i] : first[i + 1]]`."""
+    members = np.argsort(row)
+    rows, first = np.unique(row[members], return_index=True)
+    return rows, np.append(first, len(row)), members
+
+
+def _random(seed: int, stream: int, shape) -> np.ndarray:
+    """Random numbers from 0 to below 1. The first rows are the same for any number of rows.
+    Raises on a seed that is not a whole number from 0 up: numpy would take `None` for a new
+    seed on every call."""
+    _check_count(seed, "seed", least=0)
+    return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(stream,))).random(shape)
+
+
+@njit(cache=True)
+def _repeats(rows, offsets, dest_pos, n_dests):
+    """Whether one of the rows of a table lists a destination twice."""
+    last_row = np.full(n_dests, -1)
+    for row in rows:
+        for j in dest_pos[offsets[row] : offsets[row + 1]]:
+            if last_row[j] == row:
+                return True
+            last_row[j] = row
+    return False
+
+
+@njit(cache=True)
+def _shares(table, i, bins):
+    """The destinations of the i-th origin, their probabilities, and the origin's reach: the
+    number of bins up to the last one that counts.
+
+    A bin counts if it holds a destination with a weight. It has its own probability and that of
+    the bins just before it that do not count, and splits it in proportion to the weights. Without
+    a bin that counts, the probabilities and the reach are 0."""
+    pairs = slice(table.offsets[table.row[i]], table.offsets[table.row[i] + 1])
+    dest, cost = table.dest_pos[pairs], table.cost[pairs]
+    n_bins = len(bins) - 1
+    in_bin, total = np.full(len(dest), -1), np.zeros(n_bins)
+    for j in range(len(dest)):
+        if bins[0] <= cost[j] < bins[-1]:  # not true of a missing or an infinite cost
+            in_bin[j] = np.searchsorted(bins, cost[j], side="right") - 1
+            total[in_bin[j]] += table.weight[dest[j]]
+    per_weight = np.zeros(n_bins)  # the number of bins whose trips a weight of 1 gets
+    waiting = 0  # bins whose trips go to the next one that counts
+    for b in range(n_bins):
+        waiting += 1
+        if total[b] > 0:
+            per_weight[b], waiting = waiting / total[b], 0
+    reach = n_bins - waiting
+    share = np.zeros(len(dest))
+    for j in range(len(dest)):
+        if reach > 0 and in_bin[j] >= 0:
+            share[j] = table.weight[dest[j]] * per_weight[in_bin[j]] / reach
+    return dest, share, reach
+
+
+@njit(cache=True)
+def _drawn(cumulative, u):
+    """The position that each random number falls on, in proportion to the weights whose running
+    total is `cumulative`. One without weight is never drawn."""
+    return np.searchsorted(cumulative, u * cumulative[-1], side="right")
+
+
+@njit(cache=True)
+def _draw(table, first, members, bins, u):
+    """For each draw of an origin, the positions of its destinations, one for each number in its
+    row of `u`, and the reach of the origin. The draws of the i-th origin of the table are
+    `members[first[i] : first[i + 1]]`."""
+    pos, reach = np.empty(u.shape, np.int32), np.zeros(len(u), np.int64)
+    for i in range(len(table.row)):
+        dest, share, reached = _shares(table, i, bins)
+        if reached > 0:
+            cumulative = np.cumsum(share)
+            for draw in members[first[i] : first[i + 1]]:
+                pos[draw] = dest[_drawn(cumulative, u[draw])]
+                reach[draw] = reached
+    return pos, reach
+
+
+@njit(cache=True)
+def _keep_or_move(place, n_places, base, scenario, first, members, bins, u):
+    """For each trip, the position in `scenario` of the destination it moves to, or -1 if it
+    stays, and the factor on its weight. The factor is 0 where the origin reaches nothing, and
+    missing where `base` rules the trip out. `place` has the position in `dest_weight` of each
+    trip's destination, which tells the destinations of both tables apart. The trips of the i-th
+    origin are `members[first[i] : first[i + 1]]`."""
+    pos, factor = np.full(len(place), -1), np.full(len(place), np.nan)
+    old, new = np.zeros(n_places), np.zeros(n_places)  # the probabilities from one origin
+    for i in range(len(base.row)):
+        dest, share, reach_before = _shares(base, i, bins)
+        before = base.place[dest]
+        old[before] = share
+        dest, share, reach_after = _shares(scenario, i, bins)
+        after = scenario.place[dest]
+        new[after] = share
+        gained = np.cumsum(np.maximum(share - old[after], 0))
+        for trip in members[first[i] : first[i + 1]]:
+            p, q = old[place[trip]], new[place[trip]]
+            if p == 0:
+                continue
+            factor[trip] = reach_after / reach_before
+            # Nothing has gained where the origin reaches nothing anymore, or where a lower `q`
+            # is a matter of rounding: then there is nowhere to move to
+            if u[trip, 0] * p >= q and len(gained) > 0 and gained[-1] > 0:
+                pos[trip] = dest[_drawn(gained, u[trip, 1])]
+        old[before] = 0
+        new[after] = 0
+    return pos, factor
+
+
+def _as_weights(values, name: str, ids: pd.Index | pd.Series) -> np.ndarray:
+    """`values` as weights; raises on one that is negative, missing or infinite. `ids` are the
+    places they belong to."""
+    weight = _as_numbers(values, name)
+    invalid = ~((weight >= 0) & (weight < np.inf))
+    if invalid.any():
+        raise DataError(
+            f"`{name}` has {invalid.sum()} values that are negative, missing or infinite, e.g. "
+            f"for {list(ids[invalid].unique()[:3])}."
+        )
+    return weight
+
+
+def _as_bins(bins) -> np.ndarray:
+    edges = _as_numbers(bins, "bins")
+    if len(edges) < 2 or not (edges[1:] >= edges[:-1]).all():  # not true of a missing one
+        raise DataError("`bins` must hold two edges or more, none of them below the one before.")
+    return edges
+
+
+def _check_columns(table: pd.DataFrame, name: str, columns: list[str]) -> None:
+    if not isinstance(table, pd.DataFrame) or not set(columns) <= set(table):
+        raise DataError(f"`{name}` must be a table with the columns `{'`, `'.join(columns)}`.")
+
+
+def _check_count(n: int, name: str, least: int = 1) -> None:
+    if not (isinstance(n, (int, np.integer)) and n >= least):
+        raise DataError(f"`{name}` must be a whole number from {least} up, not {n!r}.")

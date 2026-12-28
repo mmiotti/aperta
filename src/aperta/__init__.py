@@ -67,7 +67,7 @@ import logging
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
-from aperta import costs, errors, od, routing
+from aperta import costs, errors, flows, od, routing
 from aperta.network import Network
 from aperta.od import ODTable
 from aperta.routing import RouteFeature, RouteSet
@@ -105,6 +105,7 @@ __all__ = [
     "RouteSet",
     "costs",
     "errors",
+    "flows",
     "od",
     "routing",
 ]
