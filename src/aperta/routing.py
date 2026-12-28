@@ -33,8 +33,10 @@ parameters + graph into one object; for now, callers compose the pieces.
 """
 
 import logging
-from collections.abc import Iterable, Sequence
+import time
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Callable, NamedTuple, TypeVar
 
 import networkx as nx
@@ -44,12 +46,21 @@ import pandas as pd
 from aperta import _kernel
 from aperta.errors import DataError
 from aperta.network import Network
-from aperta.od import ODTable, _node_pairs
+from aperta.od import ODTable, _AllReached, _check_size, _merged, _node_layers
 from aperta.od_pairs import TieredODNodePairs, TieredODPairs
 
 # ---------------------------------------------------------------------------
 # Routing on a `Network`
 # ---------------------------------------------------------------------------
+
+# The pairs of `od.all_reached` are found by routing some origins at a time to all destinations.
+# About how many bytes the costs and features of these origins take: on 700,000 nodes, a tenth of
+# it doubles the time, and twice as much saves none
+_BLOCK = 500_000_000
+# The number of origins from which the number of pairs is estimated
+_SAMPLE = 100
+# What an error advises
+_REACH_LESS = "Lower the `cutoff`, pass fewer places"
 
 
 @dataclass(frozen=True)
@@ -112,6 +123,7 @@ def route(
     cutoff: float | None = None,
     features: Iterable[RouteFeature] = (),
     out: str = "time_net",
+    max_pairs: float | None = 1e9,
     threads: int | None = None,
 ) -> ODTable:
     """Costs on the network for pairs of places, and what is collected along the routes.
@@ -133,6 +145,11 @@ def route(
     closed edge never makes a route raise. A destination that no way leads to, or none within the
     cutoff, has a cost of `inf`. Where the cost is missing or infinite, the features are missing.
 
+    **Pairs that the cutoff defines.** With the pairs of `od.all_reached`, the table holds the
+    destination nodes that each origin node reaches within the `cutoff`, itself included if it is
+    one of them, and no others: neither those further away nor those that are not eligible. So
+    other edge weights give other rows. To route them on the same rows, pass the table as `pairs`.
+
     **The way back.** The same pairs, routed on a network built with `u` and `v` swapped, give the
     cost from each destination to its origin.
 
@@ -143,7 +160,7 @@ def route(
 
     Args:
         net: The network.
-        pairs: What to route: a pairs object, such as `od.flat` returns, or a table of your own
+        pairs: What to route: a pairs object (`od.flat`, `od.all_reached`), or a table of your own
             (`ODTable`), of which only the pairs are read. A table that `route` returned serves
             for further routes on the same network, without a `snap`: its ids are node ids.
         edge_weight: Name of an edge column, or one value per edge in the order of `net.edges`:
@@ -153,9 +170,15 @@ def route(
             layers, or a dict with one for each, keyed `orig` and `dest`. None: the ids of the
             places are node ids.
         cutoff: Highest cost to search to, inclusive. None: search until every destination that
-            can be reached is found.
+            can be reached is found. The pairs of `od.all_reached` need one; `np.inf` gives
+            every pair that has a way.
         features: What to collect along the routes, a column for each.
         out: Name of the cost column.
+        max_pairs: Raise if the result has more pairs of nodes than this; each takes 4 bytes, and
+            4 more per column. Listed pairs are counted before anything is routed, those beyond
+            the cutoff too. For `od.all_reached`, if there could be more, the number is first
+            estimated from the routes of 100 origins, and then counted as the table grows.
+            None: no limit.
         threads: Threads to use; None: as many as numba does. The result does not depend on it.
 
     Returns:
@@ -166,8 +189,9 @@ def route(
     Raises:
         DataError: on ids and origins that cannot be routed (above); on edge weights that are
             negative or missing, or that add up to more than a float32 holds; on a feature whose
-            column is missing or holds text, and two columns of one name; on a cutoff below 0;
-            and on a table between nodes that comes with a `snap` or belongs to another network.
+            column is missing or holds text, and two columns of one name; on a cutoff below 0,
+            and on none for `od.all_reached`; on a table between nodes that comes with a `snap`
+            or belongs to another network; and on more pairs than `max_pairs`.
     """
     features = list(features)  # read more than once
     for feature in features:
@@ -179,26 +203,114 @@ def route(
     # Read before the pairs are listed, which can take long: a wrong column raises at once
     weight = net._edge_weight(edge_weight)
     collected = [feature._values(net) for feature in features]
-
-    table, orig_nodes, dest_nodes = _node_pairs(net, pairs, snap)
-    is_eligible = net._eligible[dest_nodes][table.dest_pos]
-    searched = table if is_eligible.all() else table.filter(is_eligible)
-    found = _kernel.search(
-        net,
-        weight,
-        orig_nodes,
-        dest_nodes.astype(np.int32)[searched.dest_pos],  # one per pair, so int32
-        searched.offsets,
-        cutoff=cutoff,
-        features=collected,
-        threads=threads,
+    search = partial(
+        _kernel.search, net, weight, cutoff=cutoff, features=collected, threads=threads
     )
+
+    pair_size = 4 + 4 * len(names)  # bytes: the destination, and a float32 for each column
+    table, orig_nodes, dest_nodes, orig_row, dest_col = _node_layers(net, pairs, snap)
+    is_eligible = net._eligible[dest_nodes]
+    if isinstance(pairs, _AllReached):
+        if cutoff is None:
+            raise DataError(
+                "The pairs of `od.all_reached` need a `cutoff`: they are those within it. "
+                "`cutoff=np.inf` gives every pair that has a way."
+            )
+        offsets, dest_pos, *found_columns = _all_reached(
+            search, orig_nodes, dest_nodes, is_eligible, max_pairs, pair_size
+        )
+        columns = dict(zip(names, found_columns))
+        return replace(table, offsets=offsets, dest_pos=dest_pos, _columns=columns)
+
+    table = _merged(table, pairs, orig_row, dest_col, max_pairs, pair_size)
+    is_eligible = is_eligible[table.dest_pos]
+    searched = table if is_eligible.all() else table.filter(is_eligible)
+    targets = dest_nodes.astype(np.int32)[searched.dest_pos]  # one per pair, so int32
+    found = search(orig_nodes, targets, searched.offsets)
     columns = dict(zip(names, [found.cost, *found.features]))
     if searched is not table:
         for name, values in columns.items():
             columns[name] = np.full(len(is_eligible), np.nan, np.float32)
             columns[name][is_eligible] = values
     return replace(table, _columns=columns)
+
+
+def _all_reached(
+    search: Callable[..., _kernel.Found],
+    orig_nodes: np.ndarray,
+    dest_nodes: np.ndarray,
+    is_eligible: np.ndarray,
+    max_pairs: float | None,
+    pair_size: int,
+) -> list[np.ndarray]:
+    """The pairs of origins and destinations that `search` reaches: offsets, the position of each
+    pair's destination in `dest_nodes`, its cost, and its features. Raises if there are more than
+    `max_pairs` (see `_check_size`).
+
+    Some origins at a time are routed to all destinations, which fills a block of origins x
+    destinations for the costs and for each feature. Of these, the pairs reached are kept."""
+    dest_pos = np.flatnonzero(is_eligible).astype(np.int32)
+    targets = dest_nodes[dest_pos]
+    row_size = (pair_size - 4) * max(1, len(targets))  # bytes: a block has no destinations
+    step = max(1, _BLOCK // row_size)
+
+    def reached_from(origins: np.ndarray) -> Iterator[list[np.ndarray]]:
+        for some in np.split(origins, np.arange(step, len(origins), step)):
+            # In a variable, a block would still be there while the next one is filled
+            yield _reached(search(some, targets), dest_pos)
+
+    n_origins = len(orig_nodes)
+    if max_pairs is not None and n_origins * len(targets) > max_pairs and n_origins > _SAMPLE:
+        _check_estimate(reached_from, orig_nodes, max_pairs, pair_size)
+
+    n_pairs, parts = 0, []
+    for kept in reached_from(orig_nodes):
+        parts.append(kept)
+        n_pairs += len(kept[1])
+        _check_size(n_pairs, max_pairs, pair_size, "at least ", _REACH_LESS)
+    sizes, *columns = [_next_column(parts) for _ in range(len(parts[0]))]
+    return [np.append(0, np.cumsum(sizes)), *columns]
+
+
+def _reached(found: _kernel.Found, dest_pos: np.ndarray) -> list[np.ndarray]:
+    """What is kept of a search from some origins to shared targets: the number of targets that
+    each origin reaches, and for each of these its value in `dest_pos`, its cost and features."""
+    is_reached = np.isfinite(found.cost)
+    blocks = np.broadcast_to(dest_pos, is_reached.shape), found.cost, *found.features
+    return [np.count_nonzero(is_reached, axis=1), *(block[is_reached] for block in blocks)]
+
+
+def _next_column(parts: list[list[np.ndarray]]) -> np.ndarray:
+    """The first arrays of all parts as one. Each is taken out of its part and let go once it is
+    copied: with `np.concatenate`, the whole column would be there twice."""
+    column = np.empty(sum(len(part[0]) for part in parts), parts[0][0].dtype)
+    end = 0
+    for part in parts:
+        values = part.pop(0)
+        start, end = end, end + len(values)
+        column[start:end] = values
+    return column
+
+
+def _check_estimate(
+    reached_from: Callable[[np.ndarray], Iterator[list[np.ndarray]]],
+    origins: np.ndarray,
+    max_pairs: float,
+    pair_size: int,
+) -> None:
+    """Raises if the origins reach more pairs than `max_pairs`, going by a sample of them."""
+    sample = np.random.default_rng(0).choice(origins, _SAMPLE, replace=False)
+    # Not timed: the first search may compile the kernel. Two origins, since only a search from
+    # more than one runs on numba's threads, and the first of these compiles more
+    list(reached_from(sample[:2]))
+    scale = len(origins) / _SAMPLE
+    start = time.perf_counter()
+    n_pairs = scale * sum(len(kept[1]) for kept in reached_from(sample))
+    minutes = scale * (time.perf_counter() - start) / 60
+    takes = f"about {minutes:,.1f} minutes (estimated from {_SAMPLE} origins)"
+    advice = f"The routes would take {takes}. {_REACH_LESS}"
+    _check_size(n_pairs, max_pairs, pair_size, "about ", advice)
+    logging.info(f"Routing about {n_pairs:,.0f} pairs, which takes {takes}.")
 
 
 # ---------------------------------------------------------------------------

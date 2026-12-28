@@ -24,7 +24,15 @@ from aperta.errors import DataError
 from aperta.od_pairs import TieredODNodePairs, reindex_by_geo_unit
 from aperta.overhead import add_geo_overheads
 from aperta.routing import route, tiered_path_costs
-from tests.test_route import by_pair, pairs_of, random_town, three_streets, toy_network
+from tests.test_od import layer
+from tests.test_route import (
+    assert_same_table,
+    by_pair,
+    pairs_of,
+    random_town,
+    three_streets,
+    toy_network,
+)
 
 INF, NAN = np.inf, np.nan
 
@@ -296,6 +304,104 @@ class WhichTableTests(unittest.TestCase):
             self.assertEqual(len(table.orig_ids), len(pairs.orig_ids))
 
 
+class AllReachedTests(unittest.TestCase):
+    """Pairs that the cutoff of the route defines. Within 4, the homes at A reach s1 at B in 2,
+    and h2 at C reaches s2 and s3 at D in 1."""
+
+    HOMES, SHOPS = NODE[:4], NODE[4:]
+    PAIRS = ap.od.all_reached(HOMES, SHOPS)
+
+    def test_the_rows_are_the_places_whose_nodes_the_table_joins(self):
+        table = door_to_door(
+            routed(self.PAIRS, cutoff=4),
+            self.PAIRS,
+            "time_net",
+            access=NODE,
+            orig_overhead=TO_LEAVE,
+            dest_overhead=TO_ARRIVE,
+        )
+        self.assertEqual(
+            by_pair(table, "time_gross"),
+            {
+                ("h1", "s1"): 1 + 2 + 10,
+                ("h2", "s2"): 2 + 1 + 20,
+                ("h2", "s3"): 2 + 1 + 30,
+                ("h3", "s1"): 3 + 2 + 10,
+                ("h4", "s1"): 4 + 2 + 10,
+            },
+        )
+        self.assertEqual(table.orig_ids.tolist(), ["h1", "h2", "h3", "h4"])
+        self.assertEqual(table.dest_ids.tolist(), ["s1", "s2", "s3"])
+        self.assertEqual((table.orig_layer, table.dest_layer), ("orig", "dest"))
+
+    def test_the_destinations_of_an_origin_are_in_the_order_of_their_layer(self):
+        # Not node by node, which would be s2, s3, s1
+        shops = self.SHOPS[["s2", "s1", "s3"]]
+        pairs = ap.od.all_reached(self.HOMES, shops)
+        table = door_to_door(routed(pairs, cutoff=5), pairs, "time_net", access=NODE)
+        self.assertEqual(table.dest_ids[table.dest_pos[:3]].tolist(), ["s2", "s1", "s3"])
+        self.assertEqual(table["time_gross"][:3].tolist(), [5, 2, 5])
+
+    def test_a_place_without_a_node_has_no_rows(self):
+        snap = NODE.mask(NODE.index.isin(["h1", "s2"]))
+        table = door_to_door(
+            routed(self.PAIRS, snap=snap, cutoff=4), self.PAIRS, "time_net", access=snap
+        )
+        self.assertEqual(
+            by_pair(table, "time_gross"), {("h2", "s3"): 1, ("h3", "s1"): 2, ("h4", "s1"): 2}
+        )
+        self.assertEqual(table.offsets.tolist(), [0, 0, 1, 2, 3])
+
+    def test_a_pair_of_nodes_that_was_dropped_from_the_table_has_no_rows(self):
+        nodes = routed(self.PAIRS, cutoff=4)
+        near = nodes.filter(nodes["time_net"] < 2)
+        table = door_to_door(near, self.PAIRS, "time_net", access=NODE)
+        self.assertEqual(by_pair(table, "time_gross"), {("h2", "s2"): 1, ("h2", "s3"): 1})
+
+    def test_a_place_with_a_missing_overhead_keeps_its_rows(self):
+        overhead = TO_ARRIVE.replace(20, NAN)  # s2
+        nodes = routed(self.PAIRS, cutoff=4)
+        table = door_to_door(nodes, self.PAIRS, "time_net", access=NODE, dest_overhead=overhead)
+        np.testing.assert_array_equal(table["time_gross"], [12, NAN, 31, 12, 12])
+
+    def test_the_same_rows_with_other_weights(self):
+        # Routed on the rows of the first table, with C to D closed
+        net = toy_network()
+        nodes = routed(self.PAIRS, cutoff=4)
+        time = net.edges["time"].mask(net.edges["u"] == "C", INF)
+        closed = route(net, nodes, edge_weight=time)
+        table = door_to_door(closed, self.PAIRS, "time_net", access=NODE)
+        self.assertEqual(table["time_gross"].tolist(), [2, INF, INF, 2, 2])
+
+    def test_a_table_routed_for_other_pairs_or_with_another_snap_raises(self):
+        listed = ap.od.flat(layer({"a": (0, 0)}), layer({"b": (0, 0)}), 9)
+        same_place = pd.Series({"a": "A", "b": "A"})
+        reached = ap.od.all_reached(same_place[["a"]], same_place[["b"]])
+        for routed_for, pairs in [(listed, reached), (reached, listed)]:
+            nodes = routed(routed_for, snap=same_place, cutoff=9)
+            with self.assertRaisesRegex(DataError, "other pairs"):
+                door_to_door(nodes, pairs, "time_net", access=same_place)
+        with self.assertRaisesRegex(DataError, "another snap"):
+            other = NODE.replace({"A": "C", "C": "A"})
+            door_to_door(routed(self.PAIRS, cutoff=4), self.PAIRS, "time_net", access=other)
+
+    def test_a_table_of_the_caller_between_access_points(self):
+        # Rides between stops: 1 to 2 takes 600 s and 2 to 1 660 s. No other pair is connected
+        rides = ap.ODTable.from_arrays([1, 2], [1, 2], [0, 1, 2], [1, 0], {"ride": [600, 660]})
+        stop = pd.Series({"a": 1, "b": 2, "c": 2})
+        table = door_to_door(rides, ap.od.all_reached(stop), "ride", access=stop)
+        self.assertEqual(
+            by_pair(table, "time_gross"),
+            {("a", "b"): 600, ("a", "c"): 600, ("b", "a"): 660, ("c", "a"): 660},
+        )
+
+    def test_layers_without_places(self):
+        for homes, shops in [(self.HOMES[:0], self.SHOPS), (self.HOMES, self.SHOPS[:0])]:
+            pairs = ap.od.all_reached(homes, shops)
+            table = door_to_door(routed(pairs, cutoff=4), pairs, "time_net", access=NODE)
+            self.assertEqual(table.offsets.tolist(), [0] * (len(homes) + 1))
+
+
 class SizeTests(unittest.TestCase):
     def test_more_pairs_than_the_limit_raise_before_anything_is_built(self):
         # 32,000 homes at one node and 32,000 shops at another: over a billion pairs, which the
@@ -306,13 +412,14 @@ class SizeTests(unittest.TestCase):
         columns = {"minutes": [5], "meters": [300.0]}
         nodes = ap.ODTable.from_arrays(["A"], ["D"], [0, 1], [0], columns)
         access = {"orig": pd.Series("A", homes.index), "dest": pd.Series("D", shops.index)}
-        pairs = ap.od.flat(homes, shops, 100)
-        # 16 bytes per pair: 4 for the destination, 4 for the cost and 8 for the meters
-        tracemalloc.start()
         self.addCleanup(tracemalloc.stop)
-        with self.assertRaisesRegex(DataError, r"1,024,000,000 pairs.*16\.4 GB.*max_pairs"):
-            door_to_door(nodes, pairs, "minutes", access=access)
-        self.assertLess(tracemalloc.get_traced_memory()[1], 100e6)  # at the peak
+        for pairs in (ap.od.flat(homes, shops, 100), ap.od.all_reached(homes, shops)):
+            # 16 bytes per pair: 4 for the destination, 4 for the cost and 8 for the meters
+            tracemalloc.start()
+            with self.assertRaisesRegex(DataError, r"1,024,000,000 pairs.*16\.4 GB.*max_pairs"):
+                door_to_door(nodes, pairs, "minutes", access=access)
+            self.assertLess(tracemalloc.get_traced_memory()[1], 100e6)  # at the peak
+            tracemalloc.stop()
 
     def test_the_limit_can_be_set_and_switched_off(self):
         # PAIRS are five
@@ -347,10 +454,10 @@ class TownTests(unittest.TestCase):
         cls.pairs = ap.od.flat(cls.homes, cls.homes, 400)
         cls.nodes = route(cls.net, cls.pairs, edge_weight="time", snap=cls.homes)
 
-    def door_to_door(self):
+    def door_to_door(self, nodes=None, pairs=None):
         return door_to_door(
-            self.nodes,
-            self.pairs,
+            nodes or self.nodes,
+            pairs or self.pairs,
             "time_net",
             access=self.homes,
             orig_overhead=self.homes["to_leave"],
@@ -400,14 +507,26 @@ class TownTests(unittest.TestCase):
         # Costs up to about 1,000, of which some are near 0: 0.4 adds them up as float32
         np.testing.assert_allclose(costs, [expected[pair] for pair in both], rtol=0, atol=1e-3)
 
+    def test_all_reached_gives_the_rows_of_all_pairs_that_are_reached(self):
+        # The same homes with every pair listed, less those beyond the cutoff
+        args = {"edge_weight": "time", "snap": self.homes, "cutoff": 100}
+        everything = ap.od.flat(self.homes, self.homes, INF)
+        listed = self.door_to_door(route(self.net, everything, **args), everything)
+        listed = listed.filter(np.isfinite(listed["time_gross"]))
+        pairs = ap.od.all_reached(self.homes)
+        table = self.door_to_door(route(self.net, pairs, **args), pairs)
+        self.assertGreater(len(table["time_gross"]), 10_000)
+        self.assertLess(len(table["time_gross"]), 140_000)  # of 160,000
+        assert_same_table(table, listed)
+
     def test_the_result_does_not_depend_on_how_many_pairs_are_listed_at_a_time(self):
-        whole = self.door_to_door()
-        for chunk in (1, 1000):
-            with mock.patch("aperta.od._CHUNK", chunk):
-                pieces = self.door_to_door()
-            self.assertEqual(pieces.offsets.tolist(), whole.offsets.tolist())
-            self.assertEqual(pieces.dest_pos.tolist(), whole.dest_pos.tolist())
-            np.testing.assert_array_equal(pieces["time_gross"], whole["time_gross"])
+        everything = ap.od.all_reached(self.homes)
+        nodes = route(self.net, everything, edge_weight="time", snap=self.homes, cutoff=60)
+        for args in ((self.nodes, self.pairs), (nodes, everything)):
+            whole = self.door_to_door(*args)
+            for chunk in (1, 1000):
+                with mock.patch("aperta.od._CHUNK", chunk):
+                    assert_same_table(self.door_to_door(*args), whole)
 
 
 if __name__ == "__main__":

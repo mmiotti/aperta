@@ -9,6 +9,8 @@ The hand-worked cases use this toy network (one-way edges, with their times):
 Nothing leads to E, so E is not eligible. Every other node reaches every other one.
 """
 
+import re
+import tracemalloc
 import unittest
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 import aperta as ap
-from aperta import RouteFeature
+from aperta import RouteFeature, _kernel, routing
 from aperta.errors import DataError
 from aperta.od_pairs import get_pairs
 from aperta.routing import (
@@ -31,6 +33,8 @@ from aperta.routing import (
     tiered_path_aggregate,
     tiered_path_costs,
 )
+from tests.test_kernel import scipy_costs
+from tests.test_od import layer
 
 INF, NAN = np.inf, np.nan
 TIME = {"EA": 1.0, "AB": 2.0, "BC": 2.0, "AC": 5.0, "CD": 1.0, "DA": 3.0}
@@ -80,6 +84,13 @@ def by_pair(table, column="time_net"):
     if len(set(keys)) < len(keys):
         raise AssertionError(f"The table repeats a pair: {keys}")
     return dict(zip(keys, table[column].tolist()))
+
+
+def assert_same_table(table, expected):
+    """The same layers, pairs and columns, in the same order."""
+    for name in ("orig_ids", "dest_ids", "offsets", "dest_pos"):
+        np.testing.assert_array_equal(getattr(table, name), getattr(expected, name))
+    np.testing.assert_equal(table._columns, expected._columns)
 
 
 class CostTests(unittest.TestCase):
@@ -260,6 +271,120 @@ class NetworkTests(unittest.TestCase):
         for pairs in (None, pd.DataFrame({"orig": ["A"], "dest": ["B"]})):
             with self.assertRaisesRegex(DataError, "pairs"):
                 route(toy_network(), pairs, edge_weight="time")
+
+
+def layer_of(nodes):
+    """Nodes of the toy network, such as "ACD", as a layer that needs no snap."""
+    return pd.Series(index=list(nodes), dtype=object)
+
+
+class AllReachedTests(unittest.TestCase):
+    """Pairs that the cutoff defines. On the toy network, the times to every node are
+
+    from A: B 2, C 4, D 5       from B: C 2, D 3, A 6
+    from C: D 1, A 4, B 6       from D: A 3, B 5, C 7
+    """
+
+    def test_every_node_within_the_cutoff_makes_a_pair(self):
+        # The cutoff is inclusive, and a node reaches itself
+        pairs = ap.od.all_reached(layer_of("ABCD"))
+        table = route(toy_network(), pairs, edge_weight="time", cutoff=4)
+        self.assertEqual(
+            by_pair(table),
+            {
+                **{("A", "A"): 0, ("A", "B"): 2, ("A", "C"): 4},
+                **{("B", "B"): 0, ("B", "C"): 2, ("B", "D"): 3},
+                **{("C", "C"): 0, ("C", "D"): 1, ("C", "A"): 4},
+                **{("D", "D"): 0, ("D", "A"): 3},
+            },
+        )
+        self.assertEqual((table.orig_layer, table.dest_layer), ("nodes", "nodes"))
+
+    def test_an_infinite_cutoff_gives_every_pair_that_has_a_way(self):
+        pairs = ap.od.all_reached(layer_of("ABC"))
+        for open_edges, n_pairs in [
+            ({"AB": 1, "BA": 1, "BC": 2, "CB": 2}, 9),
+            ({"AB": 1, "BA": 1, "BC": 2}, 7),  # C reaches itself only
+            ({"AB": 1, "BA": 1}, 5),  # and nothing reaches it
+        ]:
+            with self.subTest(open_edges):
+                net, time = three_streets(open_edges)
+                table = route(net, pairs, edge_weight=time, cutoff=INF)
+                self.assertEqual(len(by_pair(table)), n_pairs)
+                self.assertTrue(np.isfinite(table["time_net"]).all())
+
+    def test_an_edge_that_takes_no_time(self):
+        net, pairs = toy_network(TIME | {"CD": 0.0}), ap.od.all_reached(layer_of("ACD"))
+        table = route(net, pairs, edge_weight="time", cutoff=3)
+        self.assertEqual(
+            by_pair(table),
+            {("A", "A"): 0, ("C", "C"): 0, ("C", "D"): 0, ("C", "A"): 3}
+            | {("D", "D"): 0, ("D", "A"): 3},
+        )
+
+    def test_places_that_share_a_node_are_one_origin_and_one_destination(self):
+        homes = pd.Series({"h1": "A", "h2": "C", "h3": "A", "nowhere": None})
+        shops = pd.Series({"s1": "D", "s2": "B", "s3": "D", "nowhere": None})
+        table = route(
+            toy_network(),
+            ap.od.all_reached(homes, shops),
+            edge_weight="time",
+            snap={"orig": homes, "dest": shops},
+            cutoff=5,
+        )
+        self.assertEqual(by_pair(table), {("A", "D"): 5, ("A", "B"): 2, ("C", "D"): 1})
+        self.assertEqual(table.orig_ids.tolist(), ["A", "C"])
+        self.assertEqual(table.dest_ids.tolist(), ["D", "B"])
+
+    def test_an_origin_that_reaches_nothing_stays_without_pairs(self):
+        pairs = ap.od.all_reached(layer_of("BC"), layer_of("D"))
+        table = route(toy_network(), pairs, edge_weight="time", cutoff=1)
+        self.assertEqual(table.orig_ids.tolist(), ["B", "C"])
+        self.assertEqual(table.offsets.tolist(), [0, 0, 1])
+
+    def test_nodes_that_are_not_eligible(self):
+        # E raises as an origin. As a destination it makes no pair, also where a way leads to it
+        to_e, from_e = (ap.od.all_reached(layer_of(nodes), layer_of("EAB")) for nodes in "AE")
+        for turned_around in (False, True):
+            net = toy_network(turned_around=turned_around)
+            table = route(net, to_e, edge_weight="time", cutoff=INF)
+            self.assertEqual(set(by_pair(table)), {("A", "A"), ("A", "B")})
+            with self.assertRaisesRegex(DataError, "'E'.*prune"):
+                route(net, from_e, edge_weight="time", cutoff=INF)
+
+    def test_features_along_the_routes(self):
+        # Lengths: A-B 20, B-C 30, C-D 40, D-A 0
+        table = route(
+            toy_network(),
+            ap.od.all_reached(layer_of("AD")),
+            edge_weight="time",
+            cutoff=5,
+            features=[RouteFeature("length"), RouteFeature("stress", agg="max")],
+        )
+        self.assertEqual(by_pair(table, "length")["A", "D"], 90)
+        self.assertEqual(by_pair(table, "stress_max")["A", "D"], 4)
+        self.assertEqual(by_pair(table, "length")["D", "A"], 0)
+        self.assertTrue(np.isnan(by_pair(table, "stress_max")["A", "A"]))
+
+    def test_layers_without_places(self):
+        some, none = layer_of("A"), layer_of("")
+        for homes, shops, offsets in [(some, none, [0, 0]), (none, some, [0]), (none, none, [0])]:
+            table = route(
+                toy_network(),
+                ap.od.all_reached(homes, shops),
+                edge_weight="time",
+                cutoff=5,
+                features=[RouteFeature("length")],
+            )
+            self.assertEqual(table.offsets.tolist(), offsets)
+            self.assertEqual((len(table["time_net"]), len(table["length"])), (0, 0))
+
+    def test_a_cutoff_is_required(self):
+        pairs = ap.od.all_reached(layer_of("A"))
+        with self.assertRaisesRegex(DataError, r"cutoff.*np\.inf"):
+            route(toy_network(), pairs, edge_weight="time")
+        with self.assertRaisesRegex(DataError, "cutoff"):
+            route(toy_network(), pairs, edge_weight="time", cutoff=-1)
 
 
 class FeatureTests(unittest.TestCase):
@@ -459,6 +584,163 @@ class ParityTests(unittest.TestCase):
                 np.testing.assert_allclose([found[p] for p in pairs], expected, rtol=1e-6)
 
 
+def star(n, from_center=1.0, to_center=1.0):
+    """Node 0 in the middle of `n` - 1 others, with an edge to each of them and one back."""
+    center, others = np.zeros(n - 1, int), np.arange(1, n)
+    time = np.repeat([from_center, to_center], n - 1)
+    return ap.Network.from_arrays(
+        np.arange(n),
+        np.arange(n),
+        np.zeros(n),
+        np.append(center, others),
+        np.append(others, center),
+        edge_columns={"time": time},
+    )
+
+
+class LimitTests(unittest.TestCase):
+    """The limit on the size of the result, `max_pairs`."""
+
+    def test_of_listed_pairs_the_pairs_of_nodes_are_counted(self):
+        # Five pairs of places are three pairs of nodes; a cutoff takes none of them away
+        homes, shops, pairs = SnapTests.HOMES, SnapTests.SHOPS, SnapTests.PAIRS
+        args = {"edge_weight": "time", "snap": {"orig": homes, "dest": shops}, "cutoff": 0}
+        for limit in (3, None):
+            table = route(toy_network(), pairs, max_pairs=limit, **args)
+            self.assertEqual(table["time_net"].tolist(), [INF] * 3)
+        with self.assertRaisesRegex(DataError, "3 pairs.*max_pairs"):
+            route(toy_network(), pairs, max_pairs=2, **args)
+
+    def test_a_node_with_many_places_takes_no_memory_for_all_their_pairs(self):
+        # 200 homes at one node and 200 shops at another: 40,000 pairs of places. Listed all at
+        # once, they take 16 bytes each
+        homes = layer(dict.fromkeys(range(200), (0, 0)))
+        shops = layer(dict.fromkeys(range(200, 400), (0, 0)))
+        snap = {"orig": pd.Series("A", homes.index), "dest": pd.Series("D", shops.index)}
+        net, pairs = toy_network(), ap.od.flat(homes, shops, 1)
+        with mock.patch("aperta.od._CHUNK", 2000):
+            route(net, pairs, edge_weight="time", snap=snap)  # compiling takes memory too
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            table = route(net, pairs, edge_weight="time", snap=snap)
+            self.assertLess(tracemalloc.get_traced_memory()[1], 40_000 * 8)
+        self.assertEqual(by_pair(table), {("A", "D"): 5})
+
+    def test_of_reached_pairs_those_within_the_cutoff_are_counted(self):
+        # 200 x 200 = 40,000 pairs, of which a cutoff of 1 reaches the 200 of a node to itself,
+        # the 199 from the center and the 199 to it
+        net = star(200)
+        pairs = ap.od.all_reached(net.nodes)
+        for cutoff, n_pairs in [(1, 598), (2, 40_000)]:
+            for limit in (n_pairs * 2, None):
+                table = route(net, pairs, edge_weight="time", cutoff=cutoff, max_pairs=limit)
+                self.assertEqual(len(table.dest_pos), n_pairs)
+        with self.assertRaisesRegex(DataError, "about 40,000 pairs.*cutoff.*max_pairs"):
+            route(net, pairs, edge_weight="time", cutoff=2, max_pairs=20_000)
+
+    def test_the_estimate_is_near_the_number_of_pairs_and_states_size_and_time(self):
+        net = random_town(np.random.default_rng(4)).prune()
+        pairs = ap.od.all_reached(net.nodes)
+        n_pairs = len(route(net, pairs, edge_weight="time", cutoff=100).dest_pos)
+        with self.assertRaisesRegex(DataError, r"GB.*minutes.*100 origins") as raised:
+            route(net, pairs, edge_weight="time", cutoff=100, max_pairs=1000)
+        estimate = int(
+            re.search(r"about ([\d,]+) pairs", str(raised.exception))[1].replace(",", "")
+        )
+        self.assertNotEqual(estimate, n_pairs)
+        self.assertLess(abs(estimate / n_pairs - 1), 0.2)
+
+    def test_the_full_matrix_of_a_large_network_raises_without_a_limit_of_ones_own(self):
+        # 32,000 x 32,000 pairs, all reached: just above the default of a billion
+        net = star(32_000)
+        with self.assertRaisesRegex(DataError, r"1,024,000,000 pairs.*8\.2 GB"):
+            route(net, ap.od.all_reached(net.nodes), edge_weight="time", cutoff=INF)
+
+    def test_the_time_that_is_stated_includes_the_features(self):
+        # On a clock that a search moves on by 1 s for each origin and column, 600 origins with a
+        # cost and two features take 1,800 s
+        now, search = [0.0], _kernel.search
+
+        def slow_search(net, weight, origins, *args, features=(), **kwargs):
+            now[0] += len(origins) * (1 + len(features))
+            return search(net, weight, origins, *args, features=features, **kwargs)
+
+        net = star(600)
+        features = [RouteFeature("time", name="a"), RouteFeature("time", name="b")]
+        args = {"edge_weight": "time", "cutoff": 2, "features": features, "max_pairs": 1000}
+        for block in (routing._BLOCK, 1):  # also with one origin at a time
+            with (
+                mock.patch("aperta.routing.time", mock.Mock(perf_counter=lambda: now[0])),
+                mock.patch("aperta.routing._kernel.search", slow_search),
+                mock.patch("aperta.routing._BLOCK", block),
+                self.assertRaisesRegex(DataError, r"about 30\.0 minutes"),
+            ):
+                route(net, ap.od.all_reached(net.nodes), **args)
+
+    def test_the_time_that_is_stated_leaves_out_what_only_the_first_search_takes(self):
+        # A search takes 1 s for each origin, so 600 origins take 10 minutes. The first search
+        # from more than one origin takes 1,000 s more: it is the first on numba's threads, which
+        # compiles the kernel for them
+        now, search, is_first = [0.0], _kernel.search, [True]
+
+        def slow_search(net, weight, origins, *args, **kwargs):
+            now[0] += len(origins)
+            if len(origins) > 1 and is_first[0]:
+                now[0] += 1000
+                is_first[0] = False
+            return search(net, weight, origins, *args, **kwargs)
+
+        net = star(600)
+        with (
+            mock.patch("aperta.routing.time", mock.Mock(perf_counter=lambda: now[0])),
+            mock.patch("aperta.routing._kernel.search", slow_search),
+            self.assertRaisesRegex(DataError, r"about 10\.0 minutes"),
+        ):
+            route(net, ap.od.all_reached(net.nodes), edge_weight="time", cutoff=2, max_pairs=1000)
+
+    def test_the_size_counts_every_column(self):
+        # Every node reaches all: a million pairs, with 4 bytes for the destination of each and 4
+        # for each of 100 columns
+        net = star(1000)
+        with self.assertRaisesRegex(DataError, r"1,000,000 pairs and take about 0\.4 GB"):
+            route(
+                net,
+                ap.od.all_reached(net.nodes),
+                edge_weight="time",
+                cutoff=2,
+                max_pairs=500_000,
+                features=[RouteFeature("time", name=f"time_{i}") for i in range(99)],
+            )
+
+    def test_an_estimate_that_lets_a_run_through_is_logged(self):
+        net = star(200)
+        with self.assertLogs(level="INFO") as logged:
+            route(net, ap.od.all_reached(net.nodes), edge_weight="time", cutoff=1, max_pairs=20_000)
+        self.assertRegex(logged.output[0], r"about [\d,]+ pairs.*minutes")
+
+    def test_a_run_that_the_estimate_let_through_stops_at_the_limit(self):
+        # Within 5 the center reaches 1,000 nodes, and every other node only itself: 1,999 pairs.
+        # The 100 origins of the estimate miss the center, so it says 1,000
+        net = star(1000, to_center=100.0)
+        pairs = ap.od.all_reached(net.nodes.sort_index())  # the center first
+        args = {"edge_weight": "time", "cutoff": 5}
+        self.assertEqual(len(route(net, pairs, max_pairs=1999, **args).dest_pos), 1999)
+        with self.assertRaisesRegex(DataError, "at least 1,999 pairs.*cutoff.*max_pairs"):
+            route(net, pairs, max_pairs=1500, **args)
+        # Counted whenever some origins are routed: with one at a time, 1,000 and then 1 more each
+        with mock.patch("aperta.routing._BLOCK", 1):
+            with self.assertRaisesRegex(DataError, "at least 1,501 pairs"):
+                route(net, pairs, max_pairs=1500, **args)
+
+    def test_a_run_from_few_origins_is_counted_without_an_estimate(self):
+        # 11 pairs (see AllReachedTests)
+        pairs = ap.od.all_reached(layer_of("ABCD"))
+        args = {"edge_weight": "time", "cutoff": 4}
+        self.assertEqual(len(route(toy_network(), pairs, max_pairs=11, **args).dest_pos), 11)
+        with self.assertRaisesRegex(DataError, "at least 11 pairs"):
+            route(toy_network(), pairs, max_pairs=10, **args)
+
+
 class CallTests(unittest.TestCase):
     """What holds for any call, on a random town with 400 homes, several of them at one node."""
 
@@ -486,10 +768,68 @@ class CallTests(unittest.TestCase):
         whole = route(self.net, self.pairs, **args)
         for chunk in (1, 1000):
             with mock.patch("aperta.od._CHUNK", chunk):
-                pieces = route(self.net, self.pairs, **args)
-            for name in ("orig_ids", "dest_ids", "offsets", "dest_pos"):
-                self.assertEqual(getattr(pieces, name).tolist(), getattr(whole, name).tolist())
-            np.testing.assert_array_equal(pieces["time_net"], whole["time_net"])
+                assert_same_table(route(self.net, self.pairs, **args), whole)
+
+    def all_reached(self, time, cutoff, **kwargs):
+        """150 of the homes to all of them. They lie 100 km from their nodes, which changes
+        nothing: no distance is measured."""
+        homes = self.homes.set_geometry(self.homes.translate(100_000))
+        return route(
+            self.net,
+            ap.od.all_reached(homes.iloc[:150], homes),
+            edge_weight=time,
+            snap=self.homes,
+            cutoff=cutoff,
+            **kwargs,
+        )
+
+    def test_all_reached_equals_the_list_of_every_pair_within_the_cutoff(self):
+        # The list is SciPy's. A tenth of the edges take no time
+        time = self.net.edges["time"].copy()
+        time[::10] = 0
+        net, nodes = self.net.with_edge_columns(time=time), self.homes["node_id"]
+        origins = nodes.iloc[:150].unique()
+        costs = pd.DataFrame(scipy_costs(net, net.node_pos(origins)), origins, net.nodes.index)
+        costs = costs[nodes.unique()].stack()
+        costs = costs[costs < INF]
+        for cutoff in (0, 60, 150, INF):
+            with self.subTest(cutoff=cutoff):
+                expected = costs[costs <= cutoff]
+                found = by_pair(self.all_reached(time, cutoff))
+                self.assertGreater(len(expected), 90)
+                self.assertEqual(set(found), set(expected.index))
+                np.testing.assert_allclose(
+                    [found[pair] for pair in expected.index], expected, rtol=1e-6
+                )
+
+    def test_all_reached_does_not_depend_on_how_many_origins_are_routed_at_a_time(self):
+        features = [RouteFeature("length"), RouteFeature("signal", "max", on="node")]
+        whole = self.all_reached("time", 100, features=features)
+        # 1 byte: one origin at a time. A row of 324 destinations and three columns has 3,888
+        for size in (1, 20_000):
+            with mock.patch("aperta.routing._BLOCK", size):
+                assert_same_table(self.all_reached("time", 100, features=features), whole)
+
+    def test_all_reached_holds_what_a_route_of_listed_pairs_finds_within_the_cutoff(self):
+        features = [RouteFeature("length"), RouteFeature("stress", "mean")]
+        args = {"edge_weight": "time", "snap": self.homes, "cutoff": 60, "features": features}
+        listed = route(self.net, self.pairs, **args)
+        listed = listed.filter(np.isfinite(listed["time_net"]))
+        table = route(self.net, ap.od.all_reached(self.homes), **args)
+        self.assertGreater(len(table.dest_pos), len(listed.dest_pos))
+        for name in ("time_net", "length", "stress_mean"):
+            found, expected = by_pair(table, name), by_pair(listed, name)
+            self.assertGreater(len(expected), 1000)
+            np.testing.assert_array_equal([found[p] for p in expected], list(expected.values()))
+
+    def test_the_rows_of_all_reached_can_be_routed_with_other_weights(self):
+        # Twice the time: by themselves these weights reach fewer pairs within the cutoff
+        table = self.all_reached("time", 60)
+        slower = route(self.net, table, edge_weight=self.net.edges["time"] * 2, cutoff=60)
+        self.assertEqual(slower.dest_pos.tolist(), table.dest_pos.tolist())
+        time = table["time_net"]
+        np.testing.assert_array_equal(slower["time_net"], np.where(time <= 30, 2 * time, INF))
+        self.assertEqual(slower._routed_for, table._routed_for)
 
     def test_concurrent_calls_give_the_results_of_single_calls(self):
         # The calls differ in origins, weights and closed edges, and serial and parallel ones run
@@ -558,9 +898,17 @@ class CallTests(unittest.TestCase):
 
     def test_one_thread_starts_no_other(self):
         # Nor does listing the pairs: a server answers each request on a thread of its own
-        pairs = ap.od.flat(self.homes, self.homes, 400)
-        with mock.patch("threading.Thread.start", side_effect=AssertionError("a new thread")):
-            route(self.net, pairs, edge_weight="time", snap=self.homes, threads=1)
+        for pairs in (ap.od.flat(self.homes, self.homes, 400), ap.od.all_reached(self.homes)):
+            with mock.patch("threading.Thread.start", side_effect=AssertionError("a new thread")):
+                route(
+                    self.net,
+                    pairs,
+                    edge_weight="time",
+                    snap=self.homes,
+                    cutoff=100,
+                    max_pairs=40_000,  # above it, `all_reached` estimates the size first
+                    threads=1,
+                )
 
 
 if __name__ == "__main__":

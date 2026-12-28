@@ -4,6 +4,7 @@ import unittest
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import shapely
 
 import aperta as ap
@@ -227,6 +228,37 @@ class FlatTests(unittest.TestCase):
             self.assertIn(part, text)
         alone = repr(ap.od.flat(self.HOMES, self.HOMES, 500, include_self=False))
         self.assertIn("2 pairs", alone)
+
+
+class AllReachedTests(unittest.TestCase):
+    """The builder alone. Which pairs it stands for shows in `route` (`test_route`) and in
+    `door_to_door` (`test_costs`)."""
+
+    def test_it_names_two_layers_of_places_of_any_kind(self):
+        # Only the ids are read: places need no coordinates, and none that fit together
+        homes = layer({"h1": (8.5, 47.4), "h2": (8.6, 47.4)}, crs="EPSG:4326")
+        shops = pd.DataFrame({"node_id": [7, 8, 9]}, index=["s1", "s2", "s3"])
+        pairs = ap.od.all_reached(homes, shops)
+        self.assertEqual(pairs.orig_ids.tolist(), ["h1", "h2"])
+        self.assertEqual(pairs.dest_ids.tolist(), ["s1", "s2", "s3"])
+        for part in ("od.all_reached", "2 origins", "3 destinations"):
+            self.assertIn(part, repr(pairs))
+
+    def test_one_layer_serves_both_ends(self):
+        pairs = ap.od.all_reached(pd.Series([7, 8], index=["a", "b"]))
+        self.assertEqual(pairs.orig_ids.tolist(), ["a", "b"])
+        self.assertEqual(pairs.dest_ids.tolist(), ["a", "b"])
+
+    def test_layers_without_unique_ids_raise(self):
+        places = pd.Series([7, 8, 9], index=["a", "b", "b"])
+        for orig, dest, message in [
+            (places, None, "`orig`.*'b'"),
+            (places[:2], places, "`dest`.*'b'"),
+            (places[:2].rename({"a": None}), None, "`orig`"),
+            (["a", "b"], None, "`orig`.*list"),
+        ]:
+            with self.subTest(message), self.assertRaisesRegex(DataError, message):
+                ap.od.all_reached(orig, dest)
 
 
 if __name__ == "__main__":

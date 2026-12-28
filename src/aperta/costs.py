@@ -10,7 +10,7 @@ from numba import njit
 
 from aperta.errors import DataError
 from aperta.network import _as_numbers, _positions, _unique_ids
-from aperta.od import ODTable, _access_points, _chunks
+from aperta.od import ODTable, _access_points, _AllReached, _check_size, _chunks, _Joined
 
 
 def door_to_door(
@@ -40,7 +40,9 @@ def door_to_door(
         door_to_door(table, pairs, "time_net", access=homes, orig_overhead=time, dest_overhead=time)
 
     The rows are those of the pairs, in their order. Places that share a node share its costs on
-    the network and have rows and overheads of their own.
+    the network and have rows and overheads of their own. The pairs of `od.all_reached` are those
+    that the table holds: every two places whose nodes are a pair in it, with the destinations of
+    an origin in the order of their layer.
 
     **Costs that are missing or infinite.**
 
@@ -49,6 +51,8 @@ def door_to_door(
     - It is `inf` where it is so in the table, and for a pair of nodes that the table does not
       hold: one that was dropped with `filter` or, in a table of your own, one without a
       connection.
+    - With `od.all_reached`, a place without a node and a pair of nodes that the table does not
+      hold have no rows instead.
 
     **Which table goes with which pairs.** A table that `route` returned remembers the pairs and
     the snap it was routed for, also after `filter`, and hands them on to a table that is routed
@@ -95,15 +99,13 @@ def door_to_door(
     before = np.where(row < 0, np.nan, _overhead(orig_overhead, pairs.orig_ids, "orig_overhead"))
     after = np.where(col < 0, np.nan, _overhead(dest_overhead, pairs.dest_ids, "dest_overhead"))
 
+    if isinstance(pairs, _AllReached):
+        pairs = _Joined(pairs, table, row, col)
     offsets = np.append(0, np.cumsum(pairs._sizes))
     n_pairs = offsets[-1]
-    if max_pairs is not None and n_pairs > max_pairs:
-        # Bytes per pair: 4 for the destination and 4 for the cost, and the other columns
-        size = 8 + sum(np.result_type(values, np.float32).itemsize for values in others.values())
-        raise DataError(
-            f"The result would have {n_pairs:,} pairs and take {n_pairs * size / 1e9:,.1f} GB. "
-            f"Pass fewer pairs, or raise the limit (`max_pairs`, now {max_pairs:,.0f})."
-        )
+    # Bytes per pair: 4 for the destination and 4 for the cost, and the other columns
+    size = 8 + sum(np.result_type(values, np.float32).itemsize for values in others.values())
+    _check_size(n_pairs, max_pairs, size)
 
     # A pair of nodes that the table does not hold has the entry -1, and finds the last value
     net_cost = np.append(net_cost, np.float32(np.inf))

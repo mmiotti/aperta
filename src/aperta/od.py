@@ -3,9 +3,10 @@
 A **layer** is a set of places with unique ids: cells, homes, shops, or the nodes of a network.
 A pair joins a place of the origin layer to one of the destination layer.
 
-**Pairs of places.** A builder such as `flat` returns a pairs object: the two layers and a rule
-that follows from geometry alone, so the same pairs serve every mode and every set of edge
-weights. It lists its pairs only when they are needed, for some origins at a time.
+**Pairs of places.** A builder returns a pairs object: the two layers and a rule. That of `flat`
+follows from geometry alone, so the same pairs serve every mode and every set of edge weights.
+It lists its pairs only when they are needed, for some origins at a time. `all_reached` leaves
+it to the route which pairs there are: those within its cutoff.
 
 **Tables.** An `ODTable` lists pairs and holds values for them, such as travel times. It is what
 `routing.route` returns: there the origins and destinations are the network's nodes, and nodes
@@ -167,6 +168,8 @@ class ODTable:
         """Number of pairs per origin."""
         return np.diff(self.offsets)
 
+    _at_most = _sizes  # for `_Flat`, a number that is quicker to get
+
     def _listed(self, origins: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """The pairs of some origins, one origin after the other: their number per origin, and
         the position of each one's destination."""
@@ -182,7 +185,7 @@ class ODTable:
 
 class _Flat:
     """The pairs of `flat`. It has what a function that takes pairs reads of an `ODTable` too:
-    the ids of the two layers, `_network`, `_routed_for`, `_sizes`, `_listed` and
+    the ids of the two layers, `_network`, `_routed_for`, `_sizes`, `_at_most`, `_listed` and
     `_fingerprint`."""
 
     _network = _routed_for = None
@@ -215,18 +218,25 @@ class _Flat:
         )
 
     @cached_property
+    def _at_most(self) -> np.ndarray:
+        """At least the number of pairs per origin, and little more: those up to the outer edge
+        of the band around the radius. Counted on the tree, without listing them."""
+        return self._n_within(self._outer)
+
+    def _n_within(self, r: float) -> np.ndarray:
+        n = self._tree.query_ball_point(self._orig_xy, r, return_length=True)
+        return n.astype(np.int64)
+
+    @cached_property
     def _sizes(self) -> np.ndarray:
-        """Number of pairs per origin. Counted on the tree, without listing them, except for the
-        origins that have a destination in the band around the radius."""
-        sizes, outer = (
-            self._tree.query_ball_point(self._orig_xy, r, return_length=True).astype(np.int64)
-            for r in (self._inner, self._outer)
-        )
-        unsure = np.flatnonzero(outer > sizes)
+        """Number of pairs per origin. Counted on the tree, except for the origins that have a
+        destination in the band around the radius: their pairs are listed."""
+        sizes = self._n_within(self._inner)
+        unsure = np.flatnonzero(self._at_most > sizes)
         left_out = np.flatnonzero(self._itself >= 0)
         itself_xy = self._dest_xy[self._itself[left_out]]
         sizes[left_out] -= _is_nearer(self._orig_xy[left_out], itself_xy, self._r)
-        for some in _chunks(unsure, outer[unsure]):
+        for some in _chunks(unsure, self._at_most[unsure]):
             sizes[some] = self._listed(some)[0]
         return sizes
 
@@ -320,6 +330,124 @@ def flat(orig, dest, r: float, *, include_self: bool = True) -> _Flat:
     return _Flat(orig_ids, orig_xy, dest_ids, dest_xy, float(r), include_self)
 
 
+class _AllReached:
+    """The pairs of `all_reached`. It lists none: `routing.route` finds them, between nodes."""
+
+    _network = _routed_for = None
+
+    def __init__(self, orig_ids: pd.Index, dest_ids: pd.Index):
+        self.orig_ids, self.dest_ids = orig_ids, dest_ids
+
+    def __repr__(self) -> str:
+        return (
+            f"od.all_reached: {len(self.orig_ids):,} origins x {len(self.dest_ids):,} "
+            "destinations (orig x dest), those within the cutoff of the route"
+        )
+
+    @cached_property
+    def _fingerprint(self) -> str:
+        return _hash(self.orig_ids, self.dest_ids)
+
+
+_Pairs = ODTable | _Flat | _AllReached  # what a function that takes pairs accepts
+
+
+class _Joined:
+    """The pairs of places of `all_reached`, once a table between nodes says which nodes are
+    reached: every two places whose nodes are a pair in it. It lists them as `_Flat` does its
+    own. `row` and `col` are those of the places in the table (see `_access_points`)."""
+
+    def __init__(self, pairs: _AllReached, table: ODTable, row: np.ndarray, col: np.ndarray):
+        self.orig_ids, self.dest_ids = pairs.orig_ids, pairs.dest_ids
+        self._table, self._row = table, row
+        # The places at destination node j are `_places[_first[j] : _first[j + 1]]`
+        self._places = np.argsort(col, kind="stable")[np.count_nonzero(col < 0) :]
+        n_places = np.bincount(col[self._places], minlength=len(table.dest_ids))
+        self._first = np.append(0, np.cumsum(n_places))
+
+    @cached_property
+    def _sizes(self) -> np.ndarray:
+        """Number of pairs per origin, counted without listing them."""
+        per_row = _sum_by_row(self._table.offsets, self._table.dest_pos, np.diff(self._first))
+        return np.append(per_row, 0)[self._row]  # a place without a node finds the 0
+
+    def _listed(self, origins: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The pairs of some origins, one origin after the other: their number per origin, and
+        the position of each one's destination, ascending."""
+        orig, dest = _join(
+            self._row[origins],
+            self._table.offsets,
+            self._table.dest_pos,
+            self._first,
+            self._places,
+            self._sizes[origins].sum(),
+        )
+        return _by_origin(orig, dest, np.full(len(origins), -1), len(self.dest_ids))
+
+
+@njit(cache=True)
+def _sum_by_row(offsets, dest_pos, value):
+    """For each row of a table, the sum of a value that its destinations have."""
+    total = np.zeros(len(offsets) - 1, np.int64)
+    for i in range(len(total)):
+        for j in dest_pos[offsets[i] : offsets[i + 1]]:
+            total[i] += value[j]
+    return total
+
+
+@njit(cache=True)
+def _join(row, offsets, dest_pos, first, places, n_pairs):
+    """The `n_pairs` pairs of `_Joined` from origins in some rows of the table (-1: none): the
+    number of each pair's origin in `row`, and the position of its destination."""
+    orig, dest = np.empty(n_pairs, np.int32), np.empty(n_pairs, np.int32)
+    n = 0
+    for i in range(len(row)):
+        if row[i] >= 0:
+            for j in dest_pos[offsets[row[i]] : offsets[row[i] + 1]]:
+                for place in places[first[j] : first[j + 1]]:
+                    orig[n], dest[n] = i, place
+                    n += 1
+    return orig, dest
+
+
+def all_reached(orig, dest=None) -> _AllReached:
+    """Pairs of each origin with every destination that it reaches within the cutoff of a route.
+
+    Which these are follows from the network and its edge weights, so there is no radius to
+    choose, and other weights give other pairs. The cutoff goes where its unit is known:
+
+        pairs = od.all_reached(homes, shops)
+        table = routing.route(net, pairs, edge_weight="time", snap=nodes, cutoff=1800)
+
+    To compare sets of weights on the same pairs, route the others with the first `table` as
+    their pairs.
+
+    Args:
+        orig, dest: The two layers: tables or Series, indexed by unique ids. Only the ids are
+            read. None for `dest`: the same layer.
+
+    Returns:
+        A pairs object, for `routing.route` and `costs.door_to_door`. It holds the ids of the two
+        layers and no pairs.
+
+    Raises:
+        DataError: on ids that are repeated or missing, and on a layer that is not a table or a
+            Series.
+    """
+    orig_ids = _layer_ids(orig, "orig")
+    return _AllReached(orig_ids, orig_ids if dest is None else _layer_ids(dest, "dest"))
+
+
+def _layer_ids(layer: pd.DataFrame | pd.Series, end: str) -> pd.Index:
+    """The ids of a layer: a copy of its index."""
+    if not isinstance(layer, (pd.DataFrame, pd.Series)):
+        raise DataError(
+            f"`{end}` must be a table or a Series indexed by the ids of the places, not a "
+            f"{type(layer).__name__}."
+        )
+    return _unique_ids(pd.Index(layer.index, copy=True), end)
+
+
 def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
     """Ids and coordinates (one row per place) of a layer."""
     if not isinstance(layer, (gpd.GeoDataFrame, gpd.GeoSeries)):
@@ -331,7 +459,7 @@ def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
             f"`{end}` is in {_crs_name(layer.crs)}, in degrees, which are no distances. Project "
             "it with `to_crs`."
         )
-    ids = _unique_ids(pd.Index(layer.index, copy=True), end)
+    ids = _layer_ids(layer, end)
     centroids = layer.geometry.centroid
     xy = np.column_stack([centroids.x.to_numpy(float), centroids.y.to_numpy(float)])
     nowhere = ~np.isfinite(xy).all(axis=1)
@@ -370,12 +498,12 @@ def _snapped(
     return number, _positions(node_ids, nodes, "node", where)
 
 
-def _node_pairs(
-    net: Network, pairs: ODTable | _Flat, snap
-) -> tuple[ODTable, np.ndarray, np.ndarray]:
-    """The table between nodes that a route fills: each origin node once, with every node that a
-    pair of one of its places leads to, and no columns yet. With it, the positions in `net` of
-    its origins and of its destinations."""
+def _node_layers(
+    net: Network, pairs: _Pairs, snap
+) -> tuple[ODTable, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The table between nodes that a route fills: each node of the two layers once, and no pairs
+    or columns yet. With it, the positions in `net` of its origins and of its destinations, and
+    the row and the column that each place has in it (-1: a place without a node)."""
     _check_pairs(pairs)
     if pairs._network is not None:
         if snap is not None:
@@ -396,7 +524,6 @@ def _node_pairs(
             "that are (node column `eligible`), or to a network without the others "
             "(`Network.prune`)."
         )
-    offsets, dest_pos = _merged(pairs, orig_row, dest_col, len(orig_ids), len(dest_ids))
     # The snap as the node ids and which of them each place has. The table alone does not show it
     # when two places swap their nodes. Pairs that are themselves a routed table have the same
     # rows as this one, so what those were listed for holds here too.
@@ -404,14 +531,15 @@ def _node_pairs(
         pairs._fingerprint,
         _hash(orig_ids, orig_row, dest_ids, dest_col),
     )
-    table = ODTable(orig_ids, dest_ids, offsets, dest_pos, {}, net.fingerprint, routed_for)
-    return table, orig_nodes, dest_nodes
+    no_pairs = np.zeros(len(orig_ids) + 1, np.int64), np.empty(0, np.int32)
+    table = ODTable(orig_ids, dest_ids, *no_pairs, {}, net.fingerprint, routed_for)
+    return table, orig_nodes, dest_nodes, orig_row, dest_col
 
 
-def _access_points(table: ODTable, pairs: ODTable | _Flat, access) -> tuple[np.ndarray, np.ndarray]:
+def _access_points(table: ODTable, pairs: _Pairs, access) -> tuple[np.ndarray, np.ndarray]:
     """The row that each origin of the pairs has in a table between nodes, and the column that
     each destination has (-1: a place without a node). `access` in the forms of `snap`. Raises on
-    a table that was routed for other pairs or with another snap (see `_node_pairs`)."""
+    a table that was routed for other pairs or with another snap (see `_node_layers`)."""
     _check_pairs(pairs)
     for_pairs, for_snap = table._routed_for or (None, None)
     if for_pairs is not None and for_pairs != pairs._fingerprint:
@@ -434,36 +562,58 @@ def _access_points(table: ODTable, pairs: ODTable | _Flat, access) -> tuple[np.n
 
 
 def _check_pairs(pairs) -> None:
-    if not isinstance(pairs, (ODTable, _Flat)):
+    if not isinstance(pairs, _Pairs):
         raise DataError(
             "`pairs` must come from a builder such as `od.flat`, or be an ODTable, not a "
             f"{type(pairs).__name__}."
         )
 
 
+def _check_size(
+    n_pairs: float,
+    max_pairs: float | None,
+    pair_size: int,
+    how_exact: str = "",
+    advice: str = "Pass fewer pairs",
+) -> None:
+    """Raises if a result has more pairs than the `max_pairs` of the call. `pair_size` is the
+    number of bytes per pair, and `how_exact` a word before the numbers, such as "about "."""
+    if max_pairs is not None and n_pairs > max_pairs:
+        raise DataError(
+            f"The result would have {how_exact}{n_pairs:,.0f} pairs and take {how_exact}"
+            f"{n_pairs * pair_size / 1e9:,.1f} GB. {advice}, or raise the limit (`max_pairs`, "
+            f"now {max_pairs:,.0f})."
+        )
+
+
 def _merged(
-    pairs: ODTable | _Flat, orig_row: np.ndarray, dest_col: np.ndarray, n_rows: int, n_cols: int
-) -> tuple[np.ndarray, np.ndarray]:
-    """Offsets and destination positions of a table between nodes, from the pairs of places and
-    the row or column that each place has in it (-1: none)."""
+    table: ODTable,
+    pairs: ODTable | _Flat,
+    orig_row: np.ndarray,
+    dest_col: np.ndarray,
+    max_pairs: float | None,
+    pair_size: int,
+) -> ODTable:
+    """The table of `_node_layers` with its pairs: from each origin node to every node that a pair
+    of one of its places leads to. Raises once it has more than `max_pairs` (see
+    `_check_size`)."""
     origins = np.argsort(orig_row, kind="stable")[np.count_nonzero(orig_row < 0) :]
-    row = orig_row[origins]
-    # In chunks of about `_CHUNK` pairs, with all places of a row in one of them
-    chunk_of_row = np.cumsum(np.bincount(row, weights=pairs._sizes[origins])) // _CHUNK
-    cuts = np.flatnonzero(np.diff(chunk_of_row[row])) + 1
-    n_dests, parts = np.zeros(n_rows, np.int64), []
-    for some in np.split(origins, cuts):
+    n_dests, last_row = np.zeros(len(table.orig_ids), np.int64), np.full(len(table.dest_ids), -1)
+    parts = []
+    for some in _chunks(origins, pairs._at_most[origins]):
         sizes, dest = pairs._listed(some)
-        parts.append(_merge(orig_row[some], sizes, dest_col[dest], n_cols, n_dests))
-    return np.append(0, np.cumsum(n_dests)), np.concatenate(parts)
+        parts.append(_merge(orig_row[some], sizes, dest_col[dest], last_row, n_dests))
+        _check_size(int(n_dests.sum()), max_pairs, pair_size, "at least ")
+    offsets = np.append(0, np.cumsum(n_dests))
+    return replace(table, offsets=offsets, dest_pos=np.concatenate(parts))
 
 
 @njit(cache=True)
-def _merge(row, sizes, dest, n_cols, n_dests):
+def _merge(row, sizes, dest, last_row, n_dests):
     """The destinations of each row, each of them once and in the order they first appear. The
     places come row by row, `sizes` pairs each; `dest` is the column of each pair (-1: none).
-    Counts the destinations of a row in `n_dests`."""
-    last_row = np.full(n_cols, -1)  # the last row that each column was in
+    Counts the destinations of a row in `n_dests`. `last_row`, the last row that each column was
+    in (-1: none yet), goes from call to call, so a row can be spread over several of them."""
     kept = np.empty(len(dest), np.int32)
     n = first = 0
     for i in range(len(row)):
