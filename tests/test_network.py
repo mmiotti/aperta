@@ -348,6 +348,15 @@ class EdgeColumnTests(unittest.TestCase):
         with self.assertRaisesRegex(DataError, "values for"):
             toy_network().with_edge_columns(a=np.zeros(9))
 
+    def test_one_value_for_all_edges_raises(self):
+        for value in (1.5, None):
+            message = f"`a` must hold one value for each of 10 edges, not {value}"
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(DataError, message):
+                    toy_network().with_edge_columns(a=value)
+                with self.assertRaisesRegex(DataError, message):
+                    ap.Network.from_arrays(**{**toy_arrays(), "edge_columns": {"a": value}})
+
     def test_table_has_to_hold_every_edge_once(self):
         table = self.lanes_table()
         unknown = pd.DataFrame({"u": [10], "v": [30], "key": [0], "lanes": [1.0]})

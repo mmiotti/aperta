@@ -463,8 +463,9 @@ def route_set(
     """The routes themselves, for single pairs of places: one for each row of a table.
 
     They are the routes that `route` and `one_to_one` go by. To add something up along each route,
-    use the features of these two: they do not write the routes out. Written out, a route takes 4
-    bytes for each of its edges, and twice that while the set is built.
+    use the features of these two, and to add up the trips on each edge `flows.edge_volumes`: they
+    do not write the routes out. Written out, a route takes 4 bytes for each of its edges, and
+    twice that while the set is built.
 
     What is not routed is as in `route`: an id that the snap or the network does not hold raises,
     and so does an origin whose node is not eligible. A pair has no route (`RouteSet.found`) if

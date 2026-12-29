@@ -54,6 +54,14 @@ changes may occur in 0.x releases.
 - `flows.move_destinations`: elastic demand. When the costs change, each trip of a sample keeps its
   destination or moves to one that has become more likely, with no more moves than needed. Trips
   of an origin that reaches nothing anymore are dropped.
+- `flows.edge_volumes`: the trips of a sample on every edge of a `Network`, each trip on its
+  cheapest route and counted with its weight. The routes are not written out.
+- `flows.assign`: the same with feedback. The trips are routed again on the edge weights that their
+  volumes lead to, by a function of the caller, and the volumes are averaged over the passes
+  (method of successive averages). It returns the volumes and the weights that belong to them. An
+  edge that is closed at the start stays closed.
+- `flows.congestion_index`: volume over capacity to a power, with an optional cap, as a feature for
+  a model of travel times.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
   `ap.RouteSet`, the modules `ap.od`, `ap.routing`, `ap.costs` and `ap.flows`, and the exceptions
   in `ap.errors`.

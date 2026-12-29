@@ -344,13 +344,13 @@ class Network:
         self._check_order(values, name, "edges")
         return _as_numbers(values, name)
 
-    def _edge_weight(self, edge_weight) -> np.ndarray:
+    def _edge_weight(self, edge_weight, name: str = "edge_weight") -> np.ndarray:
         """The weights a search uses, in the forms of `_edge_values`; `inf` for a closed edge."""
-        weight = self._edge_values(edge_weight, "edge_weight")
+        weight = self._edge_values(edge_weight, name)
         invalid = ~(weight >= 0)
         if invalid.any():
             raise DataError(
-                f"`edge_weight` is negative or missing (NaN) on {invalid.sum()} edges, e.g. "
+                f"`{name}` is negative or missing (NaN) on {invalid.sum()} edges, e.g. "
                 f"{list(self._edge_id_index[invalid][:3])}. Use `inf` to close an edge."
             )
         return weight
@@ -570,6 +570,8 @@ def _as_offsets(offsets, n_origins: int, n_pairs: int) -> np.ndarray:
 
 
 def _check_length(values, n: int, name: str, what: str) -> None:
+    if not pd.api.types.is_list_like(values):
+        raise DataError(f"`{name}` must hold one value for each of {n} {what}, not {values!r}.")
     if len(values) != n:
         raise DataError(f"`{name}` has {len(values)} values for {n} {what}.")
 

@@ -1,4 +1,5 @@
-"""Traffic flows: a sample of the trips between places, and how it changes with the network.
+"""Traffic flows: a sample of the trips between places, how it changes with the network, and how
+many trips pass each edge.
 
 `sample_origins` draws where trips start, `sample_destinations` where they go, and
 `move_destinations` which of them go elsewhere when the costs change:
@@ -35,21 +36,28 @@ What left is the weight of the origin draws less that of their trips.
 **Trips within a place.** A place that the table lists as a destination of its own can be drawn as
 one, if the cost of that pair lies in a bin. `ODTable.filter` drops such pairs.
 
-**Random numbers.** Each of the three functions has a random stream of its own, so one seed can go
-to all of them. Two calls of the same function with one seed use the same numbers: draws that are
-to be independent, such as the origins of an area and of its surroundings, need two seeds. What a
-row draws depends on the seed and the row's position, not on the rows after it.
+**Random numbers.** Each of these three functions has a random stream of its own, so one seed can
+go to all of them. Two calls of the same function with one seed use the same numbers: draws that
+are to be independent, such as the origins of an area and of its surroundings, need two seeds.
+What a row draws depends on the seed and the row's position, not on the rows after it.
+
+**Volumes.** Two functions route a sample and add up its trips on every edge. With `edge_volumes`,
+each trip takes its cheapest route, whatever the others do. With `assign`, the trips slow each
+other down and are routed again. By how much is up to the caller, for example with a model of
+travel times in which `congestion_index` is a feature.
 """
 
-from typing import NamedTuple
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
 from numba import njit
 
+from aperta import _kernel
 from aperta.errors import DataError
-from aperta.network import _as_numbers, _positions
-from aperta.od import ODTable, _place_ids
+from aperta.network import Network, _as_numbers, _positions
+from aperta.od import ODTable, _node_pairs, _place_ids
 
 # The random stream of each function
 _ORIGINS, _DESTINATIONS, _MOVES = 0, 1, 2
@@ -224,6 +232,172 @@ def move_destinations(
     return trips.assign(dest=dest, weight=weight * factor)[factor > 0]
 
 
+def edge_volumes(
+    net: Network,
+    trips: pd.DataFrame,
+    *,
+    edge_weight,
+    snap=None,
+    threads: int | None = None,
+) -> pd.Series:
+    """The volume of each edge, when all trips take their cheapest routes on given weights.
+
+    Each trip counts with its weight on every edge of its route, the one that `routing.route_set`
+    returns. Here the routes are not written out, which takes less time and memory.
+
+    A trip loads no edge if it has no way, if it stays within a node, or if `routing.route_set`
+    does not route it, for example because one of its places has no node. An unknown id and an
+    origin whose node is not eligible raise, as they do there.
+
+    Args:
+        net: The network.
+        trips: A table with a row for each trip: `orig`, `dest` and `weight`, the number of trips
+            it stands for, such as `sample_destinations` returns. A pair can be there twice.
+        edge_weight, snap, threads: As in `routing.route`. The volumes do not depend on the
+            number of threads, except for rounding where the weights of the trips are not whole
+            numbers.
+
+    Returns:
+        A Series on the index of `Network.edges`, in the unit of the trips' weights: vehicles per
+        day, for example, if these are car trips per day. `Network.with_edge_columns` takes it as
+        a column.
+
+    Raises:
+        DataError: on ids and origins that cannot be routed (above); on weights of trips that are
+            negative, missing or infinite; and on edge weights as in `routing.route`.
+    """
+    _check_columns(trips, "trips", ["orig", "dest", "weight"])
+    weight = _as_weights(trips["weight"], 'trips["weight"]', trips["orig"])
+    *node_pairs, of_row = _node_pairs(net, trips, snap)
+    # The trips that are not searched have the number after the last pair
+    pair_weight = np.bincount(of_row, weight, minlength=len(node_pairs[1]) + 1)[:-1]
+    found = _kernel.search(
+        net, edge_weight, *node_pairs, target_weight=pair_weight, threads=threads
+    )
+    return pd.Series(found.volume)
+
+
+def congestion_index(volumes, capacity, *, beta: float, max_vc: float | None = None) -> pd.Series:
+    """How congested each edge is: its volume over its capacity, to the power of `beta`.
+
+    As an edge column, it can be a feature of a model of travel times.
+
+    Args:
+        volumes: The volume of each edge, such as `edge_volumes` returns: a Series on the index of
+            `Network.edges`, or one value per edge in their order.
+        capacity: The capacity of each edge, in the same forms and in the unit of the volumes:
+            above 0, and `inf` for an edge without a limit.
+        beta: The power, above 0. The higher it is, the less an edge counts that is far from full.
+        max_vc: The highest volume over capacity to go by; what is above it counts as this. In a
+            sample of trips on a coarse network, single edges can come out at many times their
+            capacity. None: no cap.
+
+    Returns:
+        A Series on the index of the two inputs.
+
+    Raises:
+        DataError: on volumes and capacities on two different indexes; on volumes that are
+            negative, missing or infinite; on capacities that are missing or not above 0; and on a
+            `beta` or `max_vc` that is not above 0.
+    """
+    highest = np.inf if max_vc is None else max_vc
+    if not (beta > 0 and highest > 0):
+        raise DataError(f"`beta` and `max_vc` must be above 0, not {beta!r} and {max_vc!r}.")
+    volumes, capacity = pd.Series(volumes), pd.Series(capacity)
+    edges = capacity.index
+    if not volumes.index.equals(edges):
+        raise DataError(
+            f"`volumes` ({len(volumes)} values) and `capacity` ({len(capacity)} values) need the "
+            "same index, that of `net.edges`, or one value for each of its rows."
+        )
+    volume, limit = _as_weights(volumes, "volumes", edges), _as_numbers(capacity, "capacity")
+    invalid = ~(limit > 0)
+    if invalid.any():
+        raise DataError(
+            f"`capacity` is missing or not above 0 on {invalid.sum()} edges, e.g. "
+            f"{list(edges[invalid][:3])}. Use `inf` for an edge without a limit."
+        )
+    return pd.Series(np.minimum(volume / limit, highest) ** beta, edges)
+
+
+def assign(
+    net: Network,
+    trips: pd.DataFrame,
+    *,
+    edge_weight,
+    update: Callable[[pd.Series], Any],
+    iterations: int,
+    snap=None,
+    threads: int | None = None,
+) -> tuple[pd.Series, pd.Series]:
+    """The volume of each edge, when trips avoid the edges that other trips slow down.
+
+    The trips are routed several times, and each time all of them. The first pass goes by the
+    weights given, like `edge_volumes`. Each further one goes by the weights that belong to the
+    mean volumes of the passes before it, and its own volumes then enter the mean (the method of
+    successive averages). `update` is the rule that makes weights of volumes:
+
+        edges = net.edges
+
+        def update(volumes):
+            vc = flows.congestion_index(volumes, edges["capacity"], beta=2, max_vc=2)
+            return edges["time"] * (1 + 0.3 * vc)
+
+        volumes, times = flows.assign(
+            net, trips, edge_weight="time", update=update, iterations=4, snap=nodes
+        )
+
+    The more passes there were, the less a further one can change the mean. Where the weight of an
+    edge rises with its own volume, the volumes approach an equilibrium in the long run, in which
+    no trip has a cheaper way than the one it takes. On the way there, one more pass can also lead
+    away from it.
+
+    **Closed edges.** An edge that is closed at the start (a weight of `inf`) stays closed in
+    every pass, whatever `update` returns for it. An `inf` from `update` on another edge closes it
+    for the pass that goes by these weights. A trip that then has no way loads no edge in this
+    pass, which lowers the mean.
+
+    Args:
+        net: The network.
+        trips: As in `edge_volumes`, which also says which trips load no edge.
+        edge_weight: The weights of the first pass, mostly those without traffic, in the forms
+            that `routing.route` takes.
+        update: A function that is given the volume of each edge, as a Series on the index of
+            `Network.edges`, and returns the weights of the edges under this load: a Series on
+            that index, or one value per edge in their order. It is called after every pass, the
+            last one included.
+        iterations: The number of passes after the first one, from 0 up.
+        snap: As in `routing.route`.
+        threads: As in `edge_volumes`. If two ways are equally cheap under load, the rounding there
+            can decide which of them the trips of a pass take.
+
+    Returns:
+        The mean volumes over all passes, and the weights that belong to them: what `update`
+        returns for these volumes, with `inf` on the edges closed at the start. Both are Series on
+        the index of `Network.edges`.
+
+    Raises:
+        DataError: on trips and edge weights as in `edge_volumes`; on weights from `update` that
+            are negative or missing on an edge that was open at the start, that do not fit the
+            edges, or that add up to more than a float32 holds when a pass goes by them; and on
+            `iterations` that are not a whole number from 0 up.
+    """
+    _check_count(iterations, "iterations", least=0)
+    weight = net._edge_weight(edge_weight)
+    is_closed = np.isinf(weight)
+    mean = pd.Series(np.zeros(len(weight)))
+    for n_passes in range(1, iterations + 2):
+        volumes = edge_volumes(net, trips, edge_weight=weight, snap=snap, threads=threads)
+        mean = mean + (volumes - mean) / n_passes
+        # A copy, so that `update` can write to it without changing the mean
+        updated = update(mean.copy())
+        # Not `_edge_values`, which reads a string as the name of a column of `net`
+        net._check_order(updated, "update(volumes)", "edges")
+        updated = _as_numbers(updated, "update(volumes)")
+        weight = net._edge_weight(np.where(is_closed, np.inf, updated), "update(volumes)")
+    return mean, pd.Series(weight)
+
+
 class _Rows(NamedTuple):
     """Some rows of a table, one for each of the origins at hand, as the compiled code reads
     them."""
@@ -362,8 +536,8 @@ def _keep_or_move(place, n_places, base, scenario, first, members, bins, u):
 
 
 def _as_weights(values, name: str, ids: pd.Index | pd.Series) -> np.ndarray:
-    """`values` as weights; raises on one that is negative, missing or infinite. `ids` are the
-    places they belong to."""
+    """`values` as weights; raises on one that is negative, missing or infinite. `ids` are those
+    of the places or edges they belong to."""
     weight = _as_numbers(values, name)
     invalid = ~((weight >= 0) & (weight < np.inf))
     if invalid.any():

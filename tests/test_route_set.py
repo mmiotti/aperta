@@ -43,6 +43,22 @@ def streets(net, routes):
     return [None if on is None else " ".join(names.iloc[on]) for on in each_route(routes)]
 
 
+def by_street(net, values):
+    """A Series on the index of `net.edges` as `{"AB": value, ...}`."""
+    pd.testing.assert_index_equal(values.index, net.edges.index)
+    return dict(zip(edge_names(net), values))
+
+
+def town_trips(net, n_places, rng):
+    """The nodes of some places, several at one node and every 50th without one, and 2,000 trips
+    between the places."""
+    eligible = net.nodes.index[net.nodes["eligible"]]
+    nodes = pd.Series(rng.choice(eligible, n_places), 1000 + np.arange(n_places)).astype(float)
+    nodes[::50] = NAN
+    ends = {end: rng.choice(nodes.index, 2000) for end in ("orig", "dest")}
+    return nodes, pd.DataFrame({**ends, "weight": rng.integers(1, 9, 2000) * 1.0})
+
+
 class RouteTests(unittest.TestCase):
     """The routes of a table of trips and of an OD table."""
 
@@ -169,16 +185,12 @@ class AlongRouteTests(unittest.TestCase):
         self.trips = trips_of("AD", "AE", "AB", "CC", weight=[10.0, 100.0, 4.5, 7.0])
         self.routes = route_set(self.net, self.trips, edge_weight="time")
 
-    def by_street(self, counts):
-        pd.testing.assert_index_equal(counts.index, self.net.edges.index)
-        return dict(zip(edge_names(self.net), counts))
-
     def test_routes_are_counted_on_every_edge(self):
         counts = {"EA": 0, "AB": 2, "BC": 1, "CD": 1, "AC": 0, "DA": 0}
-        self.assertEqual(self.by_street(self.routes.edge_counts()), counts)
+        self.assertEqual(by_street(self.net, self.routes.edge_counts()), counts)
         volumes = {"EA": 0, "AB": 14.5, "BC": 10, "CD": 10, "AC": 0, "DA": 0}
         for weight in (self.trips["weight"], self.trips["weight"].to_list()):
-            self.assertEqual(self.by_street(self.routes.edge_counts(weight)), volumes)
+            self.assertEqual(by_street(self.net, self.routes.edge_counts(weight)), volumes)
 
     def test_a_value_of_the_edges_is_added_up_along_each_route(self):
         # The stress is 1 on AB, 4 on BC and 2 on CD; without a route, it is missing
@@ -198,6 +210,7 @@ class AlongRouteTests(unittest.TestCase):
         stress = self.net.edges["stress"]
         for name, call, message in [
             ("too few weights", lambda: self.routes.edge_counts([1.0, 2.0]), "2 values for 4"),
+            ("one weight for all", lambda: self.routes.edge_counts(2.0), "4 pairs, not 2.0"),
             ("weights in words", lambda: self.routes.edge_counts(list("abcd")), "`weight`.*text"),
             ("too few values", lambda: self.routes.sum_over(stress[:-1].to_numpy()), "5 values"),
             ("another order", lambda: self.routes.sum_over(stress.sort_values()), "another index"),
@@ -296,16 +309,7 @@ class TownTests(unittest.TestCase):
         is_open = np.isfinite(net.edges["time"])
         time = np.where(is_open, rng.integers(0, 3, len(is_open)), INF)
         cls.net = net = net.with_edge_columns(time=time)
-        eligible = net.nodes.index[net.nodes["eligible"]]
-        cls.nodes = pd.Series(rng.choice(eligible, 300), range(1000, 1300)).astype(float)
-        cls.nodes[::50] = NAN
-        cls.trips = pd.DataFrame(
-            {
-                "orig": rng.choice(cls.nodes.index, 2000),
-                "dest": rng.choice(cls.nodes.index, 2000),
-                "weight": rng.integers(1, 9, 2000) * 1.0,
-            }
-        )
+        cls.nodes, cls.trips = town_trips(net, 300, rng)
         cls.ends = [cls.trips[end].map(cls.nodes) for end in ("orig", "dest")]
         cls.routes = route_set(net, cls.trips, edge_weight="time", snap=cls.nodes)
 

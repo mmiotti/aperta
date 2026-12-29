@@ -75,7 +75,7 @@ class ODTableTests(unittest.TestCase):
                 ap.ODTable.from_arrays(orig_ids, dest_ids, [0, 1, 2], [0, 1])
 
     def test_columns_that_are_not_one_number_per_pair_raise(self):
-        for values in ([1.0], ["x", "y"]):
+        for values in ([1.0], ["x", "y"], 1.0, None):
             with self.subTest(values=values), self.assertRaisesRegex(DataError, "minutes"):
                 ap.ODTable.from_arrays([1], ["a", "b"], [0, 2], [0, 1], {"minutes": values})
 
