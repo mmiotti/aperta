@@ -17,6 +17,7 @@ import sys
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -525,6 +526,89 @@ class SharedTargetTests(unittest.TestCase):
         self.assertEqual(_kernel.search(net, "time", none, net.node_pos(["A"])).cost.shape, (0, 1))
 
 
+class ReachedTests(unittest.TestCase):
+    """`reached`: of the targets that all origins share, only those each of them reaches."""
+
+    def test_each_origin_has_a_row_for_every_target_within_the_cutoff(self):
+        # Within 5, A reaches D (5) and itself, E reaches A (1) and itself, B reaches D (3)
+        # only, and C reaches D (1) and A (4). The length of every edge is 10
+        net = toy_network()
+        origins, targets = net.node_pos(["A", "E", "B", "C"]), net.node_pos(["D", "A", "E"])
+        length = [_kernel.Feature(np.full(6, 10.0))]
+        [found] = _kernel.reached(net, "time", cutoff=5, features=length)(origins, targets)
+        self.assertEqual(found.n_reached.tolist(), [2, 2, 1, 2])
+        orig = np.repeat(["A", "E", "B", "C"], found.n_reached)
+        dest = net._node_id[targets[found.target]]
+        self.assertEqual(
+            dict(zip(zip(orig, dest), zip(found.cost, *found.features))),
+            {
+                **{("A", "D"): (5, 30), ("A", "A"): (0, 0), ("E", "A"): (1, 10)},
+                **{("E", "E"): (0, 0), ("B", "D"): (3, 20)},
+                **{("C", "D"): (1, 10), ("C", "A"): (4, 20)},
+            },
+        )
+
+    def test_equal_to_what_a_search_of_all_targets_reaches(self):
+        n_reached = n_unreached = 0
+        for case in itertools.product(LAYOUTS, TIMES, SIZES):
+            with self.subTest(case=case):
+                net, origins, rng = random_case(*case)
+                n, m = len(net.nodes), len(net.edges)
+                targets = rng.permutation(n)[: n // 2]
+                length = rng.random(m)
+                features = [
+                    _kernel.Feature(length),
+                    _kernel.Feature(rng.normal(size=n), "min", on="node"),
+                    _kernel.Feature(rng.random(m), "mean", weight=length),
+                ]
+                pairs, more = (origins, targets), dict(features=features)
+                everywhere = _kernel.search(net, "time", *pairs).cost
+                # From a few targets of each origin to all it can reach
+                some = np.quantile(everywhere[np.isfinite(everywhere)], [0.005, 0.5])
+                for cutoff in [0, *some, None]:
+                    of_all = _kernel.search(net, "time", *pairs, **more, cutoff=cutoff)
+                    [found] = _kernel.reached(net, "time", **more, cutoff=cutoff)(*pairs)
+                    # The rows of an origin are in the order of the targets
+                    orig, column = np.nonzero(np.isfinite(of_all.cost))
+                    rows = np.repeat(np.arange(len(origins)), found.n_reached)
+                    np.testing.assert_array_equal(rows, orig)
+                    np.testing.assert_array_equal(found.target, column)
+                    for values, expected in zip(
+                        [found.cost, *found.features], [of_all.cost, *of_all.features]
+                    ):
+                        np.testing.assert_array_equal(values, expected[orig, column])
+                    n_reached += len(orig)
+                    n_unreached += of_all.cost.size - len(orig)
+        self.assertGreater(min(n_reached, n_unreached), 1000)
+
+    def test_one_thread_and_one_origin_at_a_time_change_nothing(self):
+        for case in itertools.product(LAYOUTS, TIMES, [50, 500]):
+            with self.subTest(case=case):
+                net, origins, rng = random_case(*case)
+                pairs = origins, np.arange(len(net.nodes))
+                more = dict(cutoff=2, features=[_kernel.Feature(rng.random(len(net.edges)))])
+                search = _kernel.reached(net, "time", **more)
+                [whole] = search(*pairs)
+                [serial] = _kernel.reached(net, "time", **more, threads=1)(*pairs)
+                np.testing.assert_equal(tuple(serial), tuple(whole))
+                with mock.patch("aperta._kernel._BLOCK", 1):
+                    parts = list(search(*pairs))
+                self.assertEqual(len(parts), len(origins))
+                n_reached, target, cost, features = zip(*parts)
+                np.testing.assert_array_equal(np.concatenate(n_reached), whole.n_reached)
+                np.testing.assert_array_equal(np.concatenate(target), whole.target)
+                np.testing.assert_array_equal(np.concatenate(cost), whole.cost)
+                np.testing.assert_array_equal(np.concatenate(features, axis=1), whole.features)
+
+    def test_no_targets_and_no_origins(self):
+        net, none = toy_network(), np.empty(0, int)
+        for origins, targets, n_reached in [([0, 1], none, [0, 0]), (none, [0, 1], [])]:
+            features = [_kernel.Feature(np.ones(6))]
+            [found] = _kernel.reached(net, "time", features=features)(origins, targets)
+            self.assertEqual(found.n_reached.tolist(), n_reached)
+            self.assertEqual([len(found.target), len(found.cost), len(found.features[0])], [0] * 3)
+
+
 class RejectedInputTests(unittest.TestCase):
     def test_missing_and_negative_edge_weights(self):
         net = toy_network()
@@ -535,8 +619,11 @@ class RejectedInputTests(unittest.TestCase):
     def test_a_target_listed_twice_for_all_origins(self):
         # Listed twice for one origin: see ThreadTests
         net = toy_network()
+        pairs = net.node_pos(["A"]), net.node_pos(["C", "C"])
         with self.assertRaisesRegex(DataError, "twice"):
-            _kernel.search(net, "time", net.node_pos(["A"]), net.node_pos(["C", "C"]))
+            _kernel.search(net, "time", *pairs)
+        with self.assertRaisesRegex(DataError, "twice"):
+            list(_kernel.reached(net, "time")(*pairs))
 
     def test_weights_that_add_up_beyond_the_range_of_a_cost(self):
         # A cost is returned as float32, which holds up to 3.4e38: beyond it, a target that was

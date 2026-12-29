@@ -40,7 +40,6 @@ import logging
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Callable, NamedTuple, TypeVar
 
 import networkx as nx
@@ -67,11 +66,7 @@ from aperta.od_pairs import TieredODNodePairs, TieredODPairs
 # Routing on a `Network`
 # ---------------------------------------------------------------------------
 
-# The pairs of `od.all_reached` are found by routing some origins at a time to all destinations.
-# About how many bytes the costs and features of these origins take: on 700,000 nodes, a tenth of
-# it doubles the time, and twice as much saves none
-_BLOCK = 500_000_000
-# The number of origins from which the number of pairs is estimated
+# The number of origins from which the number of pairs of `od.all_reached` is estimated
 _SAMPLE = 100
 # What an error advises
 _REACH_LESS = "Lower the `cutoff`, pass fewer places"
@@ -207,7 +202,7 @@ def route(
             and on none for `od.all_reached`; on a table between nodes that comes with a `snap`
             or belongs to another network; and on more pairs than `max_pairs`.
     """
-    names, search = _prepared(net, edge_weight, features, out, cutoff=cutoff, threads=threads)
+    names, weight, collected = _prepared(net, edge_weight, features, out)
     pair_size = 4 + 4 * len(names)  # bytes: the destination, and a float32 for each column
     table, orig_nodes, dest_nodes, orig_row, dest_col = _node_layers(net, pairs, snap)
     is_eligible = net._eligible[dest_nodes]
@@ -217,6 +212,7 @@ def route(
                 "The pairs of `od.all_reached` need a `cutoff`: they are those within it. "
                 "`cutoff=np.inf` gives every pair that has a way."
             )
+        search = _kernel.reached(net, weight, cutoff=cutoff, features=collected, threads=threads)
         offsets, dest_pos, *found_columns = _all_reached(
             search, orig_nodes, dest_nodes, is_eligible, max_pairs, pair_size
         )
@@ -227,7 +223,16 @@ def route(
     is_eligible = is_eligible[table.dest_pos]
     searched = table if is_eligible.all() else table.filter(is_eligible)
     targets = dest_nodes.astype(np.int32)[searched.dest_pos]  # one per pair, so int32
-    found = search(orig_nodes, targets, searched.offsets)
+    found = _kernel.search(
+        net,
+        weight,
+        orig_nodes,
+        targets,
+        searched.offsets,
+        cutoff=cutoff,
+        features=collected,
+        threads=threads,
+    )
     columns = dict(zip(names, [found.cost, *found.features]))
     if searched is not table:
         for name, values in columns.items():
@@ -237,11 +242,11 @@ def route(
 
 
 def _prepared(
-    net: Network, edge_weight, features: Iterable[RouteFeature], out: str, **kwargs
-) -> tuple[list[str], Callable[..., _kernel.Found]]:
-    """The names of the columns a route returns, that of the cost first, and the search that finds
-    their values. It has read the network's columns, so a wrong one raises here: before the pairs
-    are listed, which can take long."""
+    net: Network, edge_weight, features: Iterable[RouteFeature], out: str
+) -> tuple[list[str], np.ndarray, list[_kernel.Feature]]:
+    """The names of the columns a route returns, that of the cost first, and what the kernel needs
+    to find their values: the edge weights and the features. A wrong column of the network raises
+    here: before the pairs are listed, which can take long."""
     features = list(features)  # read more than once
     for feature in features:
         if not isinstance(feature, RouteFeature):
@@ -249,13 +254,11 @@ def _prepared(
     names = [out, *(feature._out for feature in features)]
     if len(set(names)) < len(names):
         raise DataError(f"Two columns of the result would have the same name: {names}.")
-    weight = net._edge_weight(edge_weight)
-    collected = [feature._values(net) for feature in features]
-    return names, partial(_kernel.search, net, weight, features=collected, **kwargs)
+    return names, net._edge_weight(edge_weight), [feature._values(net) for feature in features]
 
 
 def _all_reached(
-    search: Callable[..., _kernel.Found],
+    search: Callable[..., Iterator[_kernel.Reached]],
     orig_nodes: np.ndarray,
     dest_nodes: np.ndarray,
     is_eligible: np.ndarray,
@@ -264,19 +267,15 @@ def _all_reached(
 ) -> list[np.ndarray]:
     """The pairs of origins and destinations that `search` reaches: offsets, the position of each
     pair's destination in `dest_nodes`, its cost, and its features. Raises if there are more than
-    `max_pairs` (see `_check_size`).
-
-    Some origins at a time are routed to all destinations, which fills a block of origins x
-    destinations for the costs and for each feature. Of these, the pairs reached are kept."""
+    `max_pairs` (see `_check_size`)."""
     dest_pos = np.flatnonzero(is_eligible).astype(np.int32)
     targets = dest_nodes[dest_pos]
-    row_size = (pair_size - 4) * max(1, len(targets))  # bytes: a block has no destinations
-    step = max(1, _BLOCK // row_size)
+
+    def columns_of(found: _kernel.Reached) -> list[np.ndarray]:
+        return [found.n_reached, dest_pos[found.target], found.cost, *found.features]
 
     def reached_from(origins: np.ndarray) -> Iterator[list[np.ndarray]]:
-        for some in np.split(origins, np.arange(step, len(origins), step)):
-            # In a variable, a block would still be there while the next one is filled
-            yield _reached(search(some, targets), dest_pos)
+        return map(columns_of, search(origins, targets))
 
     n_origins = len(orig_nodes)
     if max_pairs is not None and n_origins * len(targets) > max_pairs and n_origins > _SAMPLE:
@@ -289,14 +288,6 @@ def _all_reached(
         _check_size(n_pairs, max_pairs, pair_size, "at least ", _REACH_LESS)
     sizes, *columns = [_next_column(parts) for _ in range(len(parts[0]))]
     return [np.append(0, np.cumsum(sizes)), *columns]
-
-
-def _reached(found: _kernel.Found, dest_pos: np.ndarray) -> list[np.ndarray]:
-    """What is kept of a search from some origins to shared targets: the number of targets that
-    each origin reaches, and for each of these its value in `dest_pos`, its cost and features."""
-    is_reached = np.isfinite(found.cost)
-    blocks = np.broadcast_to(dest_pos, is_reached.shape), found.cost, *found.features
-    return [np.count_nonzero(is_reached, axis=1), *(block[is_reached] for block in blocks)]
 
 
 def _next_column(parts: list[list[np.ndarray]]) -> np.ndarray:
@@ -322,6 +313,8 @@ def _check_estimate(
     # Not timed: the first search may compile the kernel. Two origins, since only a search from
     # more than one runs on numba's threads, and the first of these compiles more
     list(reached_from(sample[:2]))
+    # The time comes out too long, not too short, where the sample leaves threads idle or fills
+    # only a small part of a block
     scale = len(origins) / _SAMPLE
     start = time.perf_counter()
     n_pairs = scale * sum(len(kept[1]) for kept in reached_from(sample))
@@ -329,7 +322,8 @@ def _check_estimate(
     takes = f"about {minutes:,.1f} minutes (estimated from {_SAMPLE} origins)"
     advice = f"The routes would take {takes}. {_REACH_LESS}"
     _check_size(n_pairs, max_pairs, pair_size, "about ", advice)
-    logging.info(f"Routing about {n_pairs:,.0f} pairs, which takes {takes}.")
+    # Not `logging.info`, which sets up the root logger if the calling program has not
+    logging.getLogger(__name__).info(f"Routing about {n_pairs:,.0f} pairs, which takes {takes}.")
 
 
 def one_to_one(
@@ -368,10 +362,10 @@ def one_to_one(
             edge weights and features as in `route`.
     """
     _check_length(dest, len(orig), "dest", "origins")
-    names, search = _prepared(net, edge_weight, features, out, threads=threads)
+    names, weight, collected = _prepared(net, edge_weight, features, out)
     trips = pd.DataFrame({"orig": pd.Index(orig), "dest": pd.Index(dest)}, copy=False)
     *node_pairs, of_row = _node_pairs(net, trips, snap=None)
-    found = search(*node_pairs)
+    found = _kernel.search(net, weight, *node_pairs, features=collected, threads=threads)
     table = pd.DataFrame(dict(zip(names, [found.cost, *found.features])))
     index = orig.index if isinstance(orig, pd.Series) else range(len(orig))
     # A row that is not searched asks for a pair after the last one, so its values are missing

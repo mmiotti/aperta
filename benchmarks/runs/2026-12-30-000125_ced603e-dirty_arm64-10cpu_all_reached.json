@@ -1,0 +1,55 @@
+{
+  "benchmark": "all_reached",
+  "time": "2026-12-30T00:01:25",
+  "aperta_git_sha": "ced603e-dirty",
+  "kernel": "aperta._kernel",
+  "machine": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "processor": "arm",
+    "cpu_count": 10,
+    "load_avg_1min": 2.03173828125,
+    "reference_loop_ms": [
+      182.76012500064098,
+      182.76329200307373
+    ],
+    "python": "3.12.16",
+    "numpy": "2.5.5",
+    "numba": "0.68.1"
+  },
+  "input": {
+    "edges": "switzerland-h10/properties/edges_bike_calibrated.csv",
+    "edges_sha256": "21dff7a4e4e6fdaaab1993318f85b7ea0d836a306e3401a67ef4443285468bc4",
+    "weight": "duration_calibrated_rbike",
+    "nodes": 1766803,
+    "directed_edges": 4875046,
+    "origins": 1000,
+    "dests": 1765312,
+    "seed": 0,
+    "threads": 10,
+    "block_bytes": 500000000,
+    "reps": 3
+  },
+  "peak_rss_gb_loaded": 3.437379584,
+  "runs": [
+    {
+      "cutoff": 600.0,
+      "seconds": 0.5694099579995964,
+      "seconds_kernel": 0.35359129200151074,
+      "seconds_searching": 0.023796041998139117,
+      "block_share": 0.5791877106645287,
+      "pairs": 596644,
+      "block_cells_per_pair": 2958.735862591428,
+      "peak_rss_gb": 4.420222976
+    },
+    {
+      "cutoff": 3600.0,
+      "seconds": 0.9349880830013717,
+      "seconds_kernel": 0.6675861250005255,
+      "seconds_searching": 0.16753241599872126,
+      "block_share": 0.5348236176407722,
+      "pairs": 16613491,
+      "block_cells_per_pair": 106.25773956840257,
+      "peak_rss_gb": 4.661886976
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "benchmark": "bluecity_routing",
+  "time": "2026-10-08T15:57",
+  "aperta_git_sha": "1d7d891",
+  "kernel": "benchmarks/_prototype_kernel.py",
+  "machine": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "processor": "arm",
+    "cpu_count": 10,
+    "load_avg_1min": 1.6572265625,
+    "python": "3.12.13",
+    "numpy": "2.4.6",
+    "numba": "0.65.1",
+    "igraph": "1.0.0"
+  },
+  "input": {
+    "edges": "edges_car_core.csv",
+    "weight": "travel_time",
+    "feature": null,
+    "nodes": 45834,
+    "directed_edges": 111350,
+    "origins": 307,
+    "dests": 249,
+    "pairs": 76443,
+    "seed": 0,
+    "reps": 3
+  },
+  "igraph_ms": {
+    "costs": 3294.500374999643,
+    "routes": 3764.4265829999313,
+    "post": 25.69545799997286,
+    "routes_tuned": 3444.5866669998395
+  },
+  "kernel_ms": {
+    "1": {
+      "costs": 1019.82658299994,
+      "sums_counts": 1088.330125000084,
+      "routes": 2133.8141249998444
+    },
+    "10": {
+      "costs": 147.87441700036652,
+      "sums_counts": 177.2631660001025,
+      "routes": 322.17608300015854
+    }
+  },
+  "kernel_first_call_s": 0.2713340000000244,
+  "checks": {
+    "max_cost_diff_s": 0.0,
+    "max_route_sum_diff": 2.546585164964199e-11,
+    "max_feature_sum_diff": 0.0,
+    "identical_paths_share": 1.0,
+    "tree_counts_equal_own_paths": true,
+    "edge_counts_equal_igraph_share": 1.0
+  }
+}

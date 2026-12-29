@@ -1,0 +1,47 @@
+{
+  "benchmark": "bluecity_routing",
+  "time": "2026-12-29T11:58:51",
+  "aperta_git_sha": "ced603e",
+  "kernel": "benchmarks/_prototype_kernel.py",
+  "machine": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "processor": "arm",
+    "cpu_count": 10,
+    "load_avg_1min": 5.0078125,
+    "reference_loop_ms": [
+      189.0199589997792,
+      184.41079099920898
+    ],
+    "python": "3.12.16",
+    "numpy": "2.5.5",
+    "numba": "0.68.1"
+  },
+  "input": {
+    "edges": "bern-metro-car-public/properties/edges_car_core.csv",
+    "edges_sha256": "5c59f592708c704958a34180e0d5bf4e832c183fb9c4e6d8150f57b392319ab9",
+    "weight": "travel_time",
+    "feature": null,
+    "nodes": 45866,
+    "directed_edges": 111433,
+    "origins": 307,
+    "dests": 249,
+    "pairs": 76443,
+    "seed": 0,
+    "od_ids": "od_01dc656da3c5.csv.gz",
+    "reps": 3
+  },
+  "kernel_ms": {
+    "10": {
+      "costs": 160.9242920003453,
+      "sums_counts": 195.5237500005751,
+      "routes": 361.0350830003881
+    },
+    "1": {
+      "costs": 1118.765042000632,
+      "sums_counts": 1202.0345840001028,
+      "routes": 2379.9699999999575
+    }
+  },
+  "kernel_first_call_s": 0.19668866600022739,
+  "peak_rss_gb": 0.542408704
+}

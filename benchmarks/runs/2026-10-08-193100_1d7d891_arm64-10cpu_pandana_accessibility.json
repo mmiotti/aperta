@@ -1,0 +1,102 @@
+{
+  "benchmark": "pandana_accessibility",
+  "time": "2026-10-08T19:31:00",
+  "aperta_git_sha": "1d7d891",
+  "kernel": "benchmarks/_prototype_kernel.py",
+  "machine": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit",
+    "processor": "arm",
+    "cpu_count": 10,
+    "load_avg_1min": 2.8076171875,
+    "python": "3.12.13",
+    "numpy": "2.4.6",
+    "numba": "0.65.1",
+    "pandana": "0.8",
+    "omp_num_threads": null
+  },
+  "input": {
+    "edges": "edges_car_core.csv",
+    "weight": "travel_time",
+    "nodes": 45834,
+    "directed_edges": 111350,
+    "pandana_edges": 109627,
+    "small_horizon": 900.0,
+    "large_horizon": 3600.0,
+    "mean_nodes_within": {
+      "small": 1916.8957654723126,
+      "large": 31376.876221498373
+    },
+    "few": 10,
+    "many": 1000,
+    "od_origins": 307,
+    "subset": 0.1,
+    "pandana_threads": 10,
+    "kernel_threads": 10,
+    "seed": 0,
+    "reps": 3
+  },
+  "pandana_ms": {
+    "network": 215.78033300102106,
+    "aggregate_small": 688.1778340011806,
+    "aggregate_large": 12988.343207998696
+  },
+  "rows": [
+    {
+      "category": "Few destinations per origin (10), far away",
+      "kernel_ms": 146.85404200099583,
+      "pandana_ch_reused_ms": 4.5104159999027615,
+      "pandana_incl_build_ms": 220.29074900092382
+    },
+    {
+      "category": "Many destinations per origin (1,000), far away",
+      "kernel_ms": 159.67845799968927,
+      "pandana_ch_reused_ms": 249.32716699913726,
+      "pandana_incl_build_ms": 465.1075000001583
+    },
+    {
+      "category": "Few destinations per origin (10), nearby",
+      "kernel_ms": 5.892957999094506,
+      "pandana_ch_reused_ms": 3.046541998628527,
+      "pandana_incl_build_ms": 218.8268749996496
+    },
+    {
+      "category": "Many destinations per origin (1,000), nearby",
+      "kernel_ms": 7.111916000212659,
+      "pandana_ch_reused_ms": 104.76779199962039,
+      "pandana_incl_build_ms": 320.54812500064145
+    },
+    {
+      "category": "Everything within 15 min, from all nodes",
+      "kernel_ms": 945.051707998573,
+      "pandana_ch_reused_ms": 688.1778340011806,
+      "pandana_incl_build_ms": 903.9581670022017
+    },
+    {
+      "category": "Everything within 15 min, from 10% of nodes",
+      "kernel_ms": 96.97312500065891,
+      "pandana_ch_reused_ms": 688.1778340011806,
+      "pandana_incl_build_ms": 903.9581670022017
+    },
+    {
+      "category": "Everything within 60 min, from all nodes",
+      "kernel_ms": 17404.499166001187,
+      "pandana_ch_reused_ms": 12988.343207998696,
+      "pandana_incl_build_ms": 13204.123540999717
+    },
+    {
+      "category": "Everything within 60 min, from 10% of nodes",
+      "kernel_ms": 1755.2792500009673,
+      "pandana_ch_reused_ms": 12988.343207998696,
+      "pandana_incl_build_ms": 13204.123540999717
+    }
+  ],
+  "kernel_renumbering_s": 0.01188604100025259,
+  "kernel_first_call_s": 0.08532220899905951,
+  "checks": {
+    "max_diff_vs_scipy": 0.0,
+    "equal_to_pandana_share_small": 0.9112231094820439,
+    "p99_rel_diff_vs_pandana": 0.0010926759289948693,
+    "max_od_cost_diff_vs_pandana": 0.22992364657147846,
+    "subset_matches_all_nodes": true
+  }
+}

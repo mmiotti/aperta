@@ -9,6 +9,7 @@ The hand-worked cases use this toy network (one-way edges, with their times):
 Nothing leads to E, so E is not eligible. Every other node reaches every other one.
 """
 
+import logging
 import re
 import tracemalloc
 import unittest
@@ -22,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 import aperta as ap
-from aperta import RouteFeature, _kernel, routing
+from aperta import RouteFeature, _kernel
 from aperta.errors import DataError
 from aperta.od_pairs import get_pairs
 from aperta.routing import (
@@ -656,47 +657,65 @@ class LimitTests(unittest.TestCase):
         with self.assertRaisesRegex(DataError, r"1,024,000,000 pairs.*8\.2 GB"):
             route(net, ap.od.all_reached(net.nodes), edge_weight="time", cutoff=INF)
 
-    def test_the_time_that_is_stated_includes_the_features(self):
-        # On a clock that a search moves on by 1 s for each origin and column, 600 origins with a
-        # cost and two features take 1,800 s
-        now, search = [0.0], _kernel.search
+    def stated_minutes(self, seconds_of, preparing=0, **kwargs):
+        """The time that the error states for the routes from each of 600 nodes to all of them. On
+        its clock, the origins that are routed at a time take `seconds_of` their number and that of
+        the columns, and it takes `preparing` seconds to prepare the edge weights."""
+        now, run, prepare = [0.0], _kernel._run, _kernel._graph
 
-        def slow_search(net, weight, origins, *args, features=(), **kwargs):
-            now[0] += len(origins) * (1 + len(features))
-            return search(net, weight, origins, *args, features=features, **kwargs)
+        def slow_run(net, graph, query, threads, reductions, **more):
+            now[0] += seconds_of(len(query.origins), 1 + len(reductions.agg))
+            return run(net, graph, query, threads, reductions, **more)
 
-        net = star(600)
-        features = [RouteFeature("time", name="a"), RouteFeature("time", name="b")]
-        args = {"edge_weight": "time", "cutoff": 2, "features": features, "max_pairs": 1000}
-        for block in (routing._BLOCK, 1):  # also with one origin at a time
-            with (
-                mock.patch("aperta.routing.time", mock.Mock(perf_counter=lambda: now[0])),
-                mock.patch("aperta.routing._kernel.search", slow_search),
-                mock.patch("aperta.routing._BLOCK", block),
-                self.assertRaisesRegex(DataError, r"about 30\.0 minutes"),
-            ):
-                route(net, ap.od.all_reached(net.nodes), **args)
-
-    def test_the_time_that_is_stated_leaves_out_what_only_the_first_search_takes(self):
-        # A search takes 1 s for each origin, so 600 origins take 10 minutes. The first search
-        # from more than one origin takes 1,000 s more: it is the first on numba's threads, which
-        # compiles the kernel for them
-        now, search, is_first = [0.0], _kernel.search, [True]
-
-        def slow_search(net, weight, origins, *args, **kwargs):
-            now[0] += len(origins)
-            if len(origins) > 1 and is_first[0]:
-                now[0] += 1000
-                is_first[0] = False
-            return search(net, weight, origins, *args, **kwargs)
+        def slow_graph(*args):
+            now[0] += preparing
+            return prepare(*args)
 
         net = star(600)
+        args = {"edge_weight": "time", "cutoff": 2, "max_pairs": 1000, **kwargs}
         with (
             mock.patch("aperta.routing.time", mock.Mock(perf_counter=lambda: now[0])),
-            mock.patch("aperta.routing._kernel.search", slow_search),
-            self.assertRaisesRegex(DataError, r"about 10\.0 minutes"),
+            mock.patch.multiple(_kernel, _run=slow_run, _graph=slow_graph),
+            self.assertRaisesRegex(DataError, "minutes") as raised,
         ):
-            route(net, ap.od.all_reached(net.nodes), edge_weight="time", cutoff=2, max_pairs=1000)
+            route(net, ap.od.all_reached(net.nodes), **args)
+        return float(re.search(r"about ([\d.]+) minutes", str(raised.exception))[1])
+
+    def test_the_time_that_is_stated_includes_the_features(self):
+        # 1 s for each origin and column: 600 origins with a cost and two features take 1,800 s
+        features = [RouteFeature("time", name="a"), RouteFeature("time", name="b")]
+        minutes = self.stated_minutes(lambda origins, columns: origins * columns, features=features)
+        self.assertEqual(minutes, 30)
+
+    def test_the_time_that_is_stated_leaves_out_what_only_the_first_search_takes(self):
+        # 1 s for each origin: 600 of them take 10 minutes. The first search from more than one
+        # origin takes 1,000 s more: it is the first on numba's threads, which compiles the kernel
+        # for them
+        compiling = [1000]
+
+        def seconds_of(origins, columns):
+            return origins + (compiling.pop() if origins > 1 and compiling else 0)
+
+        self.assertEqual(self.stated_minutes(seconds_of), 10)
+
+    def test_the_time_that_is_stated_leaves_out_what_is_prepared_once_for_all_searches(self):
+        # As above, and 100 s for the edge weights, which have passed when the time is stated
+        self.assertEqual(self.stated_minutes(lambda origins, columns: origins, preparing=100), 10)
+
+    def test_the_time_that_is_stated_holds_for_searches_that_run_side_by_side(self):
+        # A search takes a minute, and as many run at once as there are threads. On 10 of them, 600
+        # origins take 60 minutes. On 128 they take 5, but the 100 origins of the estimate leave 28
+        # threads idle and take as long as 128 would: a minute, so 6 for 600
+        for threads, expected in [(10, 60), (128, 6)]:
+            with self.subTest(threads=threads):
+                minutes = self.stated_minutes(lambda n, columns: 60 * np.ceil(n / threads))
+                self.assertEqual(minutes, expected)
+
+    def test_the_time_that_is_stated_includes_what_each_block_of_origins_takes(self):
+        # 1 s for each origin, and 100 s for each block of 100, in which every origin has 8 bytes
+        # for each of 600 destinations: 600 origins take 1,200 s
+        with mock.patch("aperta._kernel._BLOCK", 100 * 8 * 600):
+            self.assertEqual(self.stated_minutes(lambda origins, columns: 100 + origins), 20)
 
     def test_the_size_counts_every_column(self):
         # Every node reaches all: a million pairs, with 4 bytes for the destination of each and 4
@@ -713,9 +732,16 @@ class LimitTests(unittest.TestCase):
             )
 
     def test_an_estimate_that_lets_a_run_through_is_logged(self):
-        net = star(200)
-        with self.assertLogs(level="INFO") as logged:
-            route(net, ap.od.all_reached(net.nodes), edge_weight="time", cutoff=1, max_pairs=20_000)
+        # In a program that has not set up its logging yet, which stays that way: a handler on the
+        # root logger would make its `logging.basicConfig` do nothing
+        net, root = star(200), logging.getLogger()
+        args = {"edge_weight": "time", "cutoff": 1, "max_pairs": 20_000}
+        with (
+            mock.patch.object(root, "handlers", []),
+            self.assertLogs("aperta.routing", level="INFO") as logged,
+        ):
+            route(net, ap.od.all_reached(net.nodes), **args)
+            self.assertEqual(root.handlers, [])
         self.assertRegex(logged.output[0], r"about [\d,]+ pairs.*minutes")
 
     def test_a_run_that_the_estimate_let_through_stops_at_the_limit(self):
@@ -728,7 +754,7 @@ class LimitTests(unittest.TestCase):
         with self.assertRaisesRegex(DataError, "at least 1,999 pairs.*cutoff.*max_pairs"):
             route(net, pairs, max_pairs=1500, **args)
         # Counted whenever some origins are routed: with one at a time, 1,000 and then 1 more each
-        with mock.patch("aperta.routing._BLOCK", 1):
+        with mock.patch("aperta._kernel._BLOCK", 1):
             with self.assertRaisesRegex(DataError, "at least 1,501 pairs"):
                 route(net, pairs, max_pairs=1500, **args)
 
@@ -805,9 +831,9 @@ class CallTests(unittest.TestCase):
     def test_all_reached_does_not_depend_on_how_many_origins_are_routed_at_a_time(self):
         features = [RouteFeature("length"), RouteFeature("signal", "max", on="node")]
         whole = self.all_reached("time", 100, features=features)
-        # 1 byte: one origin at a time. A row of 324 destinations and three columns has 3,888
+        # 1 byte: one origin at a time. With three columns, 324 destinations take 5,184 bytes
         for size in (1, 20_000):
-            with mock.patch("aperta.routing._BLOCK", size):
+            with mock.patch("aperta._kernel._BLOCK", size):
                 assert_same_table(self.all_reached("time", 100, features=features), whole)
 
     def test_all_reached_holds_what_a_route_of_listed_pairs_finds_within_the_cutoff(self):

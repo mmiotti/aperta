@@ -8,6 +8,8 @@ contributions are settled. 0.5 replaces most of the routing and OD
 internals, so changes against 0.4 would need reworking anyway. Until then,
 the setup notes below are for collaborators with commit access.
 
+Contributions are made under aperta's [MIT license](LICENSE).
+
 ## Editing notebooks
 
 Notebooks here are **jupytext-paired**: each `.ipynb` has a `.py` shadow

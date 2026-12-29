@@ -532,6 +532,29 @@ class NetworkTests(unittest.TestCase):
             assert_close(some["weight"], weight.sum() / 20_000)
             assert_same(move_destinations(trips, table, table, "time", **demand), trips)
 
+    def test_a_seed_draws_the_same_trips_whether_the_pairs_were_listed_or_reached(self):
+        # Straight on the costs between nodes. No bin goes beyond the lower cutoff
+        net = random_town(np.random.default_rng(12)).prune()
+        places, weight = net.nodes, pd.Series(1.0, net.nodes.index)
+        demand = {"dest_weight": weight, "bins": [0, 40, 80, 120], "seed": 1}
+        origins = sample_origins(weight, 4_000, seed=1)
+        listed, *reached = [
+            sample_destinations(
+                route(net, pairs, edge_weight="time", cutoff=cutoff),
+                "time_net",
+                origins=origins,
+                **demand,
+            )
+            for pairs, cutoff in [
+                (ap.od.flat(places, places, 1e6), None),
+                (ap.od.all_reached(places), 120),
+                (ap.od.all_reached(places), INF),
+            ]
+        ]
+        self.assertEqual(len(listed), 4_000)
+        for trips in reached:
+            assert_same(trips, listed)
+
 
 if __name__ == "__main__":
     unittest.main()

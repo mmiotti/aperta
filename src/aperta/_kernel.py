@@ -1,9 +1,9 @@
 """The routing kernel: cheapest routes from many origins, each to its own targets.
 
 Everything aperta routes goes through `search` (costs, features along the routes, volumes per
-edge) and `routes` (the edges of each route). Both work on positions, the rows of
-`Network.nodes` and `Network.edges`; the functions that call them translate ids and leave out
-nodes that are not eligible.
+edge), `reached` (costs and features for the targets within a cutoff only) and `routes` (the
+edges of each route). They work on positions, the rows of `Network.nodes` and `Network.edges`;
+the functions that call them translate ids and leave out nodes that are not eligible.
 
 **The search.** Dijkstra's algorithm on the network's edges, sorted by tail, with a heap that
 knows where each node is, so that a node is in it once and moves up when a cheaper way is
@@ -40,7 +40,7 @@ add up to more than float32's highest value (3.4e38).
 """
 
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
 import numba
@@ -55,6 +55,11 @@ _UNSEEN, _SETTLED = -1, -2
 
 _SUM, _MEAN, _MIN, _MAX = 0, 1, 2, 3
 _AGG = {"sum": _SUM, "mean": _MEAN, "min": _MIN, "max": _MAX}
+
+# About how many bytes `reached` reserves for the results of the origins it searches from at a
+# time. On 700,000 nodes and with a short cutoff, 200 MB take up to twice as long and 2 GB about
+# half as long; with a long cutoff, or on 100,000 nodes, the size hardly matters
+_BLOCK = 500_000_000
 
 # Two parallel calls at once, from two Python threads, end the process where numba has only its
 # built-in threading layer. So they queue here; calls on one thread do not.
@@ -78,6 +83,16 @@ class Found(NamedTuple):
     cost: np.ndarray  # inf: not reached
     features: np.ndarray  # an array like `cost` for each feature; NaN: not reached
     volume: np.ndarray | None  # per edge of the network, if weights were passed
+
+
+class Reached(NamedTuple):
+    """What `reached` finds from some of its origins. The rows are the targets that the first of
+    them reaches, in the order they were passed, then those of the second, and so on."""
+
+    n_reached: np.ndarray  # the number of rows of each origin
+    target: np.ndarray  # which of the targets passed
+    cost: np.ndarray
+    features: list[np.ndarray]
 
 
 class _Graph(NamedTuple):
@@ -116,6 +131,8 @@ class _Out(NamedTuple):
     volume: np.ndarray  # one row of edges per worker, to be added up
     edges: np.ndarray  # the edges of all routes, one route after the other; empty: not wanted
     route_offsets: np.ndarray  # read: the route of row r in `edges`, from its r-th value on
+    reached: np.ndarray  # if only targets reached get a row, which one it has; else empty
+    n_reached: np.ndarray  # per origin, how many of its rows are then filled, from the first on
     repeated: np.ndarray  # per worker, the first origin that lists a target twice
 
 
@@ -128,7 +145,7 @@ class _Work(NamedTuple):
     heap_cost: np.ndarray  # the `dist` of each node in `heap`
     pred: np.ndarray  # the edge the best way so far arrives by
     order: np.ndarray  # the settled nodes, in the order they were settled
-    slot: np.ndarray  # which target of the origin the node is; -1: none
+    slot: np.ndarray  # which of the origin's rows in the results the node has; -1: not a target
     carried: np.ndarray  # a value carried along the ways after the search
     carried_weight: np.ndarray
 
@@ -170,13 +187,52 @@ def search(
             not fit the other arguments; and on a target listed twice.
     """
     query = _query(net, origins, targets, offsets, cutoff, target_weight)
-    out = _run(net, _graph(net, edge_weight), query, threads, features)
+    out = _run(net, _graph(net, edge_weight), query, threads, _reductions(net, features))
     shape = (len(origins), len(targets)) if offsets is None else (len(targets),)
     return Found(
         cost=out.cost.reshape(shape),
         features=out.features.reshape(len(features), *shape),
         volume=out.volume.sum(axis=0) if query.volumes else None,
     )
+
+
+def reached(
+    net: Network,
+    edge_weight,
+    *,
+    cutoff: float | None = None,
+    features: Sequence[Feature] = (),
+    threads: int | None = None,
+) -> Callable[[np.ndarray, np.ndarray], Iterator[Reached]]:
+    """What `search` finds for targets that all origins share, without those not reached: as a
+    function of the origins and the targets, for which the weights and features are prepared once.
+
+    The arguments are those of `search`. How many targets an origin reaches shows only once it is
+    searched from, so there is room for all of them, for some origins at a time (`_BLOCK`). What
+    these reach is copied out of it and comes as one item, so a caller can stop in between.
+    """
+    graph, reductions = _graph(net, edge_weight), _reductions(net, features)
+    row_size = 4 * (2 + len(features))  # bytes: the target, its cost and its features
+
+    def search_from(origins: np.ndarray, targets: np.ndarray) -> Iterator[Reached]:
+        step = max(1, _BLOCK // (row_size * max(1, len(targets))))
+        for some in np.split(origins, np.arange(step, len(origins), step)):
+            query = _query(net, some, targets, None, cutoff)
+            # In a variable, the room of these origins would still be there while the next get
+            # theirs
+            yield _filled_rows(
+                query.offsets, _run(net, graph, query, threads, reductions, only_reached=True)
+            )
+
+    return search_from
+
+
+def _filled_rows(offsets: np.ndarray, out: _Out) -> Reached:
+    """Copies the rows that were filled out of the room for all targets."""
+    target, cost, *features = (
+        _filled(column, offsets, out.n_reached) for column in (out.reached, out.cost, *out.features)
+    )
+    return Reached(out.n_reached, target, cost, features)
 
 
 def routes(
@@ -202,12 +258,12 @@ def routes(
     """
     graph, query = _graph(net, edge_weight), _query(net, origins, targets, offsets)
     one_per_edge = Feature(np.ones(len(net._head)))
-    counted = _run(net, graph, query, threads, features=[one_per_edge])
+    counted = _run(net, graph, query, threads, _reductions(net, [one_per_edge]))
     n_edges = np.nan_to_num(counted.features[0]).astype(np.int64)  # float32 is exact up to 2**24
     if check is not None:
         check(n_edges)
     route_offsets = np.append(0, np.cumsum(n_edges))
-    out = _run(net, graph, query, threads, route_offsets=route_offsets)
+    out = _run(net, graph, query, threads, _reductions(net, []), route_offsets=route_offsets)
     return out.edges, route_offsets, np.isfinite(out.cost)
 
 
@@ -257,7 +313,9 @@ def _query(net: Network, origins, targets, offsets, cutoff=None, target_weight=N
     return _Query(origins, targets, offsets, shared, float(limit), volumes, target_weight.ravel())
 
 
-def _run(net: Network, graph, query, threads, features=(), route_offsets=None) -> _Out:
+def _run(
+    net: Network, graph, query, threads, reductions, *, route_offsets=None, only_reached=False
+) -> _Out:
     """Makes the arrays the searches write to, and runs them on up to `threads` workers."""
     if route_offsets is None:
         route_offsets = np.zeros(1, np.int64)
@@ -266,13 +324,15 @@ def _run(net: Network, graph, query, threads, features=(), route_offsets=None) -
     n_workers = max(1, min(threads or numba.get_num_threads(), n_origins))
     out = _Out(
         cost=np.empty(size, np.float32),
-        features=np.empty((len(features), size), np.float32),
+        features=np.empty((len(reductions.agg), size), np.float32),
         volume=np.zeros((n_workers, len(graph.head) if query.volumes else 0)),
         edges=np.empty(route_offsets[-1], np.int32),
         route_offsets=route_offsets,
+        reached=np.empty(size if only_reached else 0, np.int32),
+        n_reached=np.zeros(n_origins, np.int64),
         repeated=np.full(n_workers, n_origins),
     )
-    args = graph, query, _reductions(net, features), out
+    args = graph, query, reductions, out
     if n_workers == 1:
         _worker(0, 1, *args)
     else:
@@ -346,6 +406,9 @@ def _worker(k, n_workers, graph, query, reductions, out):
                 return
         n_settled, n_open = _settle(graph, query.origins[i], len(own), query.limit, work)
         settled = work.order[:n_settled]
+        if len(out.reached):
+            out.n_reached[i] = _close_up(settled, own, work, out.reached[first:last])
+            last = first + out.n_reached[i]
         out.cost[first:last] = np.inf
         for v in settled:
             if work.slot[v] >= 0:
@@ -362,6 +425,9 @@ def _worker(k, n_workers, graph, query, reductions, out):
             work.dist[v], work.pos[v] = np.inf, _UNSEEN
         for v in work.heap[:n_open]:
             work.dist[v], work.pos[v] = np.inf, _UNSEEN
+        if len(out.reached):  # each target's row among all of them again, as `_mark` left it
+            for j in out.reached[first:last]:
+                work.slot[own[j]] = j
         if not query.shared:
             for v in own:
                 work.slot[v] = -1
@@ -375,6 +441,42 @@ def _mark(targets, slot):
             return False
         slot[targets[j]] = j
     return True
+
+
+@njit(nogil=True, cache=True)
+def _close_up(settled, targets, work, reached):
+    """Gives the settled targets the rows 0, 1, 2, ... in `work.slot`, so that their results lie
+    side by side, and writes to `reached` which of the `targets` each of them is. Returns their
+    number.
+
+    They stay in the order of the targets. In the order they were settled, the rows would change
+    with the weights and among equal costs with the cutoff, and with the rows what is drawn from
+    the table with a given seed."""
+    n = 0
+    if 64 * len(settled) < len(targets):  # then sorting takes less than going through the targets
+        for v in settled:
+            if work.slot[v] >= 0:
+                reached[n] = work.slot[v]
+                n += 1
+        reached[:n].sort()
+    else:
+        for j in range(len(targets)):
+            reached[n] = j  # stays only if `n` moves on; no branch, which would be hard to predict
+            n += work.pos[targets[j]] == _SETTLED
+    for row in range(n):
+        work.slot[targets[reached[row]]] = row
+    return n
+
+
+@njit(nogil=True, cache=True)
+def _filled(column, offsets, n_filled):
+    """Of the room that each origin has in a column, the first values, `n_filled` of them."""
+    out = np.empty(n_filled.sum(), column.dtype)
+    end = 0
+    for i in range(len(n_filled)):
+        start, end = end, end + n_filled[i]
+        out[start:end] = column[offsets[i] : offsets[i] + n_filled[i]]
+    return out
 
 
 @njit(nogil=True, cache=True)
