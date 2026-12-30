@@ -76,5 +76,8 @@ cache/
 _experimental/
 **/_experimental/
 
+# Benchmark records of runs where git could not name the commit
+benchmarks/runs/*_unknown_*
+
 # Agent instructions: personal, per machine (project-wide ones are in AGENTS.md)
 CLAUDE.local.md
