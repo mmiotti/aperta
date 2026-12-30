@@ -63,8 +63,8 @@ changes may occur in 0.x releases.
 - `flows.congestion_index`: volume over capacity to a power, with an optional cap, as a feature for
   a model of travel times.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
-  `ap.RouteSet`, the modules `ap.od`, `ap.routing`, `ap.costs` and `ap.flows`, and the exceptions
-  in `ap.errors`.
+  `ap.RouteSet`, the modules `ap.network`, `ap.od`, `ap.routing`, `ap.costs` and `ap.flows`, and
+  the exceptions in `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 

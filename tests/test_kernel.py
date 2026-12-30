@@ -190,7 +190,7 @@ class CostTests(unittest.TestCase):
 
 
 class ScipyParityTests(unittest.TestCase):
-    """Every kind of random network, at every cutoff, with every kind of target list."""
+    """Every kind of random network, at every cutoff, to all nodes and to some of them."""
 
     def test_costs_equal_scipys(self):
         n_reached = n_unreached = 0
@@ -209,9 +209,6 @@ class ScipyParityTests(unittest.TestCase):
                     found = _kernel.search(net, "time", origins, targets, offsets, cutoff=cutoff)
                     rows = np.repeat(np.arange(len(origins)), np.diff(offsets))
                     np.testing.assert_array_equal(found.cost, expected[rows, targets])
-                    for shared in [np.arange(n), rng.permutation(n)[: n // 3], np.empty(0, int)]:
-                        of_all = _kernel.search(net, "time", origins, shared, cutoff=cutoff)
-                        np.testing.assert_array_equal(of_all.cost, expected[:, shared])
                     n_reached += np.isfinite(found.cost).sum()
                     n_unreached += np.isinf(found.cost).sum()
         self.assertGreater(min(n_reached, n_unreached), 1000)
@@ -313,18 +310,19 @@ class LongRouteTests(unittest.TestCase):
 
     def test_a_sum_over_many_edges_is_not_rounded_on_the_way(self):
         # Added up in float32, 20,000 times 0.1 comes to 1999.66
-        ends = self.net.node_pos([0]), self.net.node_pos([self.N])
+        lists = as_lists(self.net, {0: [self.N]})
         features = [_kernel.Feature(np.full(self.N, 0.1))]
-        found = _kernel.search(self.net, "time", *ends, features=features)
-        self.assertEqual(found.cost.tolist(), [[self.N]])
-        self.assertEqual(found.features.tolist(), [[[2000]]])
+        found = _kernel.search(self.net, "time", *lists, features=features)
+        self.assertEqual(found.cost.tolist(), [self.N])
+        self.assertEqual(found.features.tolist(), [[2000]])
 
     def test_a_search_ends_at_its_last_target(self):
         # Seen in the time only: to the next node, a search settles 2 nodes instead of 20,001
         def seconds(target):
-            start = time.perf_counter()
             origins = np.repeat(self.net.node_pos([0]), 20)
-            _kernel.search(self.net, "time", origins, self.net.node_pos([target]), threads=1)
+            targets = listed_for_each(self.net.node_pos([target]), 20)
+            start = time.perf_counter()
+            _kernel.search(self.net, "time", origins, *targets, threads=1)
             return time.perf_counter() - start
 
         near = min(seconds(1) for _ in range(5))
@@ -368,21 +366,22 @@ class RouteTests(unittest.TestCase):
         for case in itertools.product(LAYOUTS, TIMES, SIZES):
             with self.subTest(case=case):
                 net, origins, rng = random_case(*case)
-                every_node, time = np.arange(len(net.nodes)), net.edges["time"].to_numpy()
+                every_node = listed_for_each(np.arange(len(net.nodes)), 1)
+                time = net.edges["time"].to_numpy()
                 tail, head = tails_and_heads(net)
                 features = [_kernel.Feature(rng.random(len(time)))]
                 for origin, cost in zip(origins[:, None], scipy_costs(net, origins)):
-                    route = _kernel.search(net, time, origin, every_node, features=features)
+                    route = _kernel.search(net, time, origin, *every_node, features=features)
                     cutoff = np.median(cost[np.isfinite(cost)])
                     near = _kernel.search(
-                        net, time, origin, every_node, features=features, cutoff=cutoff
+                        net, time, origin, *every_node, features=features, cutoff=cutoff
                     )
                     expected = np.where(cost <= cutoff, route.features, np.nan)
                     np.testing.assert_array_equal(near.features, expected)
                     fastest = np.isfinite(cost[tail]) & (cost[tail] + time <= cost[head])
                     others_closed = np.where(fastest, time, np.inf)
                     alone = _kernel.search(
-                        net, others_closed, origin, every_node, features=features
+                        net, others_closed, origin, *every_node, features=features
                     )
                     np.testing.assert_array_equal(alone.features, route.features)
 
@@ -424,16 +423,6 @@ class VolumeTests(unittest.TestCase):
     def test_without_weights_there_is_no_volume(self):
         net = toy_network()
         self.assertIsNone(_kernel.search(net, "time", *as_lists(net, {"A": ["D"]})).volume)
-
-    def test_weights_of_shared_targets_come_in_the_shape_of_the_result_or_flat(self):
-        # A-B 1 over AB; A-C 2 over AB, BC; E-B 4 over EA, AB; E-C 8 over EA, AB, BC
-        net = toy_network()
-        origins, targets = net.node_pos(["A", "E"]), net.node_pos(["B", "C"])
-        trips = np.array([[1.0, 2.0], [4.0, 8.0]])
-        for weight in [trips, trips.ravel()]:
-            found = _kernel.search(net, "time", origins, targets, target_weight=weight)
-            volume = dict(zip(edge_names(net), found.volume))
-            self.assertEqual(volume, {"EA": 12, "AB": 15, "BC": 10, "CD": 0, "AC": 0, "DA": 0})
 
     def test_weights_without_rows_give_a_volume_of_zero_on_every_edge(self):
         net = toy_network()
@@ -497,35 +486,6 @@ class AlongRouteTests(unittest.TestCase):
                 np.testing.assert_array_equal(found.volume, volume)
 
 
-class SharedTargetTests(unittest.TestCase):
-    def test_one_list_for_all_origins_gives_a_row_per_origin(self):
-        net = toy_network()
-        origins, targets = net.node_pos(["A", "E", "C"]), net.node_pos(["D", "A", "E"])
-        found = _kernel.search(net, "time", origins, targets, cutoff=5)
-        self.assertEqual(found.cost.tolist(), [[5, 0, np.inf], [np.inf, 1, 0], [1, 4, np.inf]])
-
-    def test_equal_to_the_same_targets_listed_for_each_origin(self):
-        for case in itertools.product(LAYOUTS, TIMES, [50, 500]):
-            with self.subTest(case=case):
-                net, origins, rng = random_case(*case)
-                n, m, k = len(net.nodes), len(net.edges), len(origins)
-                targets = rng.permutation(n)[: n // 2]
-                length, trips = rng.random(m), rng.integers(0, 9, k * len(targets)).astype(float)
-                more = dict(cutoff=2, features=[_kernel.Feature(length)], target_weight=trips)
-                shared = _kernel.search(net, "time", origins, targets, **more)
-                listed = _kernel.search(net, "time", origins, *listed_for_each(targets, k), **more)
-                self.assertEqual(shared.cost.shape, (k, len(targets)))
-                np.testing.assert_array_equal(shared.cost.ravel(), listed.cost)
-                np.testing.assert_array_equal(shared.features.ravel(), listed.features.ravel())
-                np.testing.assert_array_equal(shared.volume, listed.volume)
-
-    def test_no_targets_and_no_origins(self):
-        net = toy_network()
-        none = np.empty(0, int)
-        self.assertEqual(_kernel.search(net, "time", net.node_pos(["A"]), none).cost.shape, (1, 0))
-        self.assertEqual(_kernel.search(net, "time", none, net.node_pos(["A"])).cost.shape, (0, 1))
-
-
 class ReachedTests(unittest.TestCase):
     """`reached`: of the targets that all origins share, only those each of them reaches."""
 
@@ -561,24 +521,21 @@ class ReachedTests(unittest.TestCase):
                     _kernel.Feature(rng.normal(size=n), "min", on="node"),
                     _kernel.Feature(rng.random(m), "mean", weight=length),
                 ]
-                pairs, more = (origins, targets), dict(features=features)
-                everywhere = _kernel.search(net, "time", *pairs).cost
+                listed, more = listed_for_each(targets, len(origins)), dict(features=features)
+                everywhere = _kernel.search(net, "time", origins, *listed).cost
                 # From a few targets of each origin to all it can reach
                 some = np.quantile(everywhere[np.isfinite(everywhere)], [0.005, 0.5])
                 for cutoff in [0, *some, None]:
-                    of_all = _kernel.search(net, "time", *pairs, **more, cutoff=cutoff)
-                    [found] = _kernel.reached(net, "time", **more, cutoff=cutoff)(*pairs)
+                    of_all = _kernel.search(net, "time", origins, *listed, **more, cutoff=cutoff)
+                    [found] = _kernel.reached(net, "time", **more, cutoff=cutoff)(origins, targets)
                     # The rows of an origin are in the order of the targets
-                    orig, column = np.nonzero(np.isfinite(of_all.cost))
-                    rows = np.repeat(np.arange(len(origins)), found.n_reached)
-                    np.testing.assert_array_equal(rows, orig)
-                    np.testing.assert_array_equal(found.target, column)
-                    for values, expected in zip(
-                        [found.cost, *found.features], [of_all.cost, *of_all.features]
-                    ):
-                        np.testing.assert_array_equal(values, expected[orig, column])
-                    n_reached += len(orig)
-                    n_unreached += of_all.cost.size - len(orig)
+                    row = np.flatnonzero(np.isfinite(of_all.cost))
+                    orig = np.repeat(np.arange(len(origins)), found.n_reached)
+                    np.testing.assert_array_equal(orig * len(targets) + found.target, row)
+                    np.testing.assert_array_equal(found.cost, of_all.cost[row])
+                    np.testing.assert_array_equal(found.features, of_all.features[:, row])
+                    n_reached += len(row)
+                    n_unreached += len(of_all.cost) - len(row)
         self.assertGreater(min(n_reached, n_unreached), 1000)
 
     def test_one_thread_and_one_origin_at_a_time_change_nothing(self):
@@ -619,11 +576,8 @@ class RejectedInputTests(unittest.TestCase):
     def test_a_target_listed_twice_for_all_origins(self):
         # Listed twice for one origin: see ThreadTests
         net = toy_network()
-        pairs = net.node_pos(["A"]), net.node_pos(["C", "C"])
         with self.assertRaisesRegex(DataError, "twice"):
-            _kernel.search(net, "time", *pairs)
-        with self.assertRaisesRegex(DataError, "twice"):
-            list(_kernel.reached(net, "time")(*pairs))
+            list(_kernel.reached(net, "time")(net.node_pos(["A"]), net.node_pos(["C", "C"])))
 
     def test_weights_that_add_up_beyond_the_range_of_a_cost(self):
         # A cost is returned as float32, which holds up to 3.4e38: beyond it, a target that was
@@ -649,9 +603,9 @@ class RejectedInputTests(unittest.TestCase):
 
     def test_offsets_that_do_not_fit_the_origins_and_targets(self):
         # Three origins and two targets: not from 0, not to 2, one too few, one too many,
-        # falling, beyond the targets, not flat, floats
+        # falling, beyond the targets, not flat, floats, none
         net = toy_network()
-        for offsets in [
+        not_offsets = [
             [1, 1, 2, 2],
             [0, 1, 1, 1],
             [0, 1, 2],
@@ -660,22 +614,18 @@ class RejectedInputTests(unittest.TestCase):
             [0, 1, 3, 2],
             [[0, 1, 1, 2]],
             [0.0, 1.0, 1.0, 2.0],
-        ]:
-            with self.subTest(offsets=offsets), self.assertRaisesRegex(DataError, "offsets"):
-                _kernel.search(net, "time", [0, 1, 2], [3, 4], offsets)
+            None,
+        ]
+        for offsets, call in itertools.product(not_offsets, [_kernel.search, _kernel.routes]):
+            case = dict(offsets=offsets, call=call)
+            with self.subTest(**case), self.assertRaisesRegex(DataError, "offsets"):
+                call(net, "time", [0, 1, 2], [3, 4], offsets)
 
-    def test_target_weights_that_do_not_fit_the_rows(self):
-        # Two origins with three shared targets: six rows, as 2 x 3 or flat. Too few, too
-        # many, none, targets x origins, one row, one column, a third axis.
+    def test_target_weights_that_do_not_fit_the_targets(self):
+        # Six targets: too few, too many, none, a single number, and six that are not flat
         net = toy_network()
-        origins, targets = net.node_pos(["A", "E"]), net.node_pos(["B", "C", "D"])
-        shapes = [(1,), (7,), (0,), (3, 2), (1, 6), (6, 1), (2, 3, 1)]
-        for shape in shapes:
-            with self.subTest(shape=shape), self.assertRaisesRegex(DataError, "target_weight"):
-                _kernel.search(net, "time", origins, targets, target_weight=np.ones(shape))
-        # Listed for each origin, the rows are flat: so are their weights
         lists = as_lists(net, {"A": ["B", "C", "D"], "E": ["B", "C", "D"]})
-        for shape in [(5,), (2, 3), (3, 2)]:
+        for shape in [(1,), (5,), (7,), (0,), (), (2, 3), (6, 1)]:
             with self.subTest(shape=shape), self.assertRaisesRegex(DataError, "target_weight"):
                 _kernel.search(net, "time", *lists, target_weight=np.ones(shape))
 
@@ -686,6 +636,14 @@ class RejectedInputTests(unittest.TestCase):
         for cutoff in [np.nan, -1, -np.inf, "4", [4], True]:
             with self.subTest(cutoff=cutoff), self.assertRaisesRegex(DataError, "cutoff"):
                 _kernel.search(net, "time", *lists, cutoff=cutoff)
+
+    def test_a_number_of_threads_that_is_not_a_whole_number_from_one_up(self):
+        # Of these, -1 stands for all threads elsewhere, such as in SciPy
+        net = toy_network()
+        lists = as_lists(net, {"A": ["B"], "C": ["D"]})
+        for threads in [0, -1, 2.5, "4"]:
+            with self.subTest(threads=threads), self.assertRaisesRegex(DataError, "`threads`"):
+                _kernel.search(net, "time", *lists, threads=threads)
 
     def test_feature_values_that_do_not_fit_the_network(self):
         # Five nodes and six edges. A Series counts only on the index of `edges` or `nodes`.
@@ -718,11 +676,11 @@ class ClosedEdgeTests(unittest.TestCase):
     def test_a_network_without_edges(self):
         net = ap.Network.from_arrays([1, 2], [0, 1], [0, 1], [], [], edge_columns={"time": []})
         found = _kernel.search(
-            net, "time", np.array([0, 1]), np.array([0, 1]), target_weight=np.ones(4),
+            net, "time", [0, 1], *listed_for_each([0, 1], 2), target_weight=np.ones(4),
             features=[_kernel.Feature(np.empty(0)), _kernel.Feature(np.ones(2), "max", "node")],
         )  # fmt: skip
-        self.assertEqual(found.cost.tolist(), [[0, np.inf], [np.inf, 0]])
-        np.testing.assert_array_equal(found.features[0], [[0, np.nan], [np.nan, 0]])
+        self.assertEqual(found.cost.tolist(), [0, np.inf, np.inf, 0])
+        np.testing.assert_array_equal(found.features[0], [0, np.nan, np.nan, 0])
         self.assertEqual(found.volume.shape, (0,))
 
 
@@ -784,11 +742,11 @@ class ThreadTests(unittest.TestCase):
         # there would be no note from the middle half of it. A sleep of 0 gives up the lock
         # without waiting; a longer one can outlast the call.
         net, origins, _ = random_case("grid, two-way", "continuous", 5000)
-        every_node = np.arange(len(net.nodes))
+        origins, every_node = np.resize(origins, 50), listed_for_each(np.arange(len(net.nodes)), 50)
 
         def call():
             start = time.perf_counter()
-            _kernel.search(net, "time", np.resize(origins, 50), every_node, threads=1)
+            _kernel.search(net, "time", origins, *every_node, threads=1)
             return start, time.perf_counter()
 
         call()  # compiles, which does hold the GIL
@@ -827,14 +785,14 @@ class ThreadTests(unittest.TestCase):
 import numba, numpy as np, aperta as ap
 from aperta import _kernel
 net = ap.Network.from_arrays([1, 2], [0, 1], [0, 1], [1, 2], [2, 1], edge_columns={"t": [1, 1]})
-print(_kernel.search(net, "t", np.arange(2), np.arange(2), threads=1).cost.tolist())
+print(_kernel.search(net, "t", [0, 1], [0, 1, 0, 1], [0, 2, 4], threads=1).cost.tolist())
 try:
     print(numba.threading_layer())
 except ValueError:
     print("not started")
 """
         run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-        expected = ["[[0.0, 1.0], [1.0, 0.0]]", "not started"]
+        expected = ["[0.0, 1.0, 1.0, 0.0]", "not started"]
         self.assertEqual(run.stdout.splitlines(), expected, run.stderr)
 
 

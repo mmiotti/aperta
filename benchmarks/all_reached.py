@@ -48,9 +48,7 @@ def run(net, nodes, origins, unreached, cutoff, reps):
         lambda: sum(len(part.cost) for part in _kernel.reached(net, **args)(from_pos, to_all)),
         reps,
     )
-    searching, _ = best_of(
-        lambda: _kernel.search(net, origins=from_pos, targets=to_none, **args), reps
-    )
+    searching, _ = best_of(lambda: list(_kernel.reached(net, **args)(from_pos, to_none)), reps)
     return {
         "cutoff": cutoff,
         "seconds": seconds,

@@ -188,7 +188,8 @@ def route(
             the cutoff too. For `od.all_reached`, if there could be more, the number is first
             estimated from the routes of 100 origins, and then counted as the table grows.
             None: no limit.
-        threads: Threads to use; None: as many as numba does. The result does not depend on it.
+        threads: Threads to use, from 1 up; None: as many as numba does. The result does not
+            depend on it.
 
     Returns:
         A table between nodes, with costs and features as float32. It keeps the fingerprints of
@@ -200,7 +201,8 @@ def route(
             negative or missing, or that add up to more than a float32 holds; on a feature whose
             column is missing or holds text, and two columns of one name; on a cutoff below 0,
             and on none for `od.all_reached`; on a table between nodes that comes with a `snap`
-            or belongs to another network; and on more pairs than `max_pairs`.
+            or belongs to another network; on more pairs than `max_pairs`; and on `threads` that
+            are not a whole number from 1 up.
     """
     names, weight, collected = _prepared(net, edge_weight, features, out)
     pair_size = 4 + 4 * len(names)  # bytes: the destination, and a float32 for each column
@@ -359,7 +361,7 @@ def one_to_one(
 
     Raises:
         DataError: on two inputs of unequal length, on nodes that cannot be routed (above), and on
-            edge weights and features as in `route`.
+            edge weights, features and `threads` as in `route`.
     """
     _check_length(dest, len(orig), "dest", "origins")
     names, weight, collected = _prepared(net, edge_weight, features, out)
@@ -476,8 +478,8 @@ def route_set(
             limit.
 
     Raises:
-        DataError: on ids and origins that cannot be routed (above), on edge weights as in
-            `route`, on a table between nodes that comes with a `snap` or belongs to another
+        DataError: on ids and origins that cannot be routed (above), on edge weights and `threads`
+            as in `route`, on a table between nodes that comes with a `snap` or belongs to another
             network, on pairs without rows, such as those of `od.flat`, and on routes with more
             edges than `max_edges`.
     """

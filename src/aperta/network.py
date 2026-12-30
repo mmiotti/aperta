@@ -576,6 +576,11 @@ def _check_length(values, n: int, name: str, what: str) -> None:
         raise DataError(f"`{name}` has {len(values)} values for {n} {what}.")
 
 
+def _check_count(n: int, name: str, least: int = 1) -> None:
+    if not (isinstance(n, (int, np.integer)) and n >= least):
+        raise DataError(f"`{name}` must be a whole number from {least} up, not {n!r}.")
+
+
 def _crs_name(crs: pyproj.CRS | None) -> str:
     return "no CRS" if crs is None else crs.to_string()
 

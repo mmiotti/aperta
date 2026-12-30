@@ -6,7 +6,8 @@ many trips pass each edge.
 
     origins = flows.sample_origins(places["trips"], 10_000, seed=1)
     pairs = od.all_reached(places.loc[origins["orig"].unique()], places)
-    ...  # `routing.route` and `costs.door_to_door`, which give `table`
+    routed = routing.route(net, pairs, edge_weight="time", snap=places, cutoff=bins[-1])
+    table = costs.door_to_door(routed, pairs, "time_net", access=places)
     demand = {"dest_weight": places["attraction"], "bins": bins, "seed": 1}
     trips = flows.sample_destinations(table, "time_gross", origins=origins, **demand)
     trips_closed = flows.move_destinations(trips, table, table_closed, "time_gross", **demand)
@@ -33,6 +34,11 @@ it reaches decides what happens to the trips that belong there:
 
 What left is the weight of the origin draws less that of their trips.
 
+**How far to route.** The table has to hold the destinations up to the end of the last bin. If the
+`cutoff` of the routes, or the radius of `od.flat`, cuts through a bin, the trips of the bin all go
+to the destinations before the cut: they come out too short, and their weights do not show it.
+`cutoff=bins[-1]` is far enough, unless costs from door to door can be below those on the network.
+
 **Trips within a place.** A place that the table lists as a destination of its own can be drawn as
 one, if the cost of that pair lies in a bin. `ODTable.filter` drops such pairs.
 
@@ -56,7 +62,7 @@ from numba import njit
 
 from aperta import _kernel
 from aperta.errors import DataError
-from aperta.network import Network, _as_numbers, _positions
+from aperta.network import Network, _as_numbers, _check_count, _positions
 from aperta.od import ODTable, _node_pairs, _place_ids
 
 # The random stream of each function
@@ -110,8 +116,8 @@ def sample_destinations(
 
     Args:
         table: Costs between places, such as `costs.door_to_door` returns, with the pairs of every
-            origin drawn. A pair that it does not hold, or whose cost is missing or infinite, is
-            not drawn.
+            origin drawn, up to the end of the last bin (see the module on how far to route). A
+            pair that it does not hold, or whose cost is missing or infinite, is not drawn.
         column: The column of `table` with the costs. They must be of the kind that `bins` were
             observed for: surveyed travel times are mostly from door to door.
         origins: The origin draws: what `sample_origins` returned, or several of its tables in
@@ -185,8 +191,9 @@ def move_destinations(
     Args:
         trips: The sample: what `sample_destinations` returned for `base`, or a part of it.
         base: The costs between places that `trips` were drawn on.
-        scenario: The costs after the change. Places are matched by their ids, and the table can
-            hold other pairs than `base`, as with the pairs of `od.all_reached`.
+        scenario: The costs after the change, again up to the end of the last bin. Places are
+            matched by their ids, and the table can hold other pairs than `base`, as with the
+            pairs of `od.all_reached`.
         column: The column with the costs, in both tables.
         dest_weight, bins: Those that `trips` were drawn with.
         seed: A whole number from 0 up (see the module on random numbers). To change trips twice in
@@ -264,7 +271,8 @@ def edge_volumes(
 
     Raises:
         DataError: on ids and origins that cannot be routed (above); on weights of trips that are
-            negative, missing or infinite; and on edge weights as in `routing.route`.
+            negative, missing or infinite; and on edge weights and `threads` as in
+            `routing.route`.
     """
     _check_columns(trips, "trips", ["orig", "dest", "weight"])
     weight = _as_weights(trips["weight"], 'trips["weight"]', trips["orig"])
@@ -377,10 +385,10 @@ def assign(
         the index of `Network.edges`.
 
     Raises:
-        DataError: on trips and edge weights as in `edge_volumes`; on weights from `update` that
-            are negative or missing on an edge that was open at the start, that do not fit the
-            edges, or that add up to more than a float32 holds when a pass goes by them; and on
-            `iterations` that are not a whole number from 0 up.
+        DataError: on trips, edge weights and `threads` as in `edge_volumes`; on weights from
+            `update` that are negative or missing on an edge that was open at the start, that do
+            not fit the edges, or that add up to more than a float32 holds when a pass goes by
+            them; and on `iterations` that are not a whole number from 0 up.
     """
     _check_count(iterations, "iterations", least=0)
     weight = net._edge_weight(edge_weight)
@@ -558,8 +566,3 @@ def _as_bins(bins) -> np.ndarray:
 def _check_columns(table: pd.DataFrame, name: str, columns: list[str]) -> None:
     if not isinstance(table, pd.DataFrame) or not set(columns) <= set(table):
         raise DataError(f"`{name}` must be a table with the columns `{'`, `'.join(columns)}`.")
-
-
-def _check_count(n: int, name: str, least: int = 1) -> None:
-    if not (isinstance(n, (int, np.integer)) and n >= least):
-        raise DataError(f"`{name}` must be a whole number from {least} up, not {n!r}.")

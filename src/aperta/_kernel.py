@@ -1,8 +1,9 @@
-"""The routing kernel: cheapest routes from many origins, each to its own targets.
+"""The routing kernel: cheapest routes from many origins to many targets.
 
 Everything aperta routes goes through `search` (costs, features along the routes, volumes per
-edge), `reached` (costs and features for the targets within a cutoff only) and `routes` (the
-edges of each route). They work on positions, the rows of `Network.nodes` and `Network.edges`;
+edge), `routes` (the edges of each route) and `reached` (costs and features). The first two take
+the targets of each origin; `reached` takes one list for all origins and returns only those that
+each of them reaches. They work on positions, the rows of `Network.nodes` and `Network.edges`;
 the functions that call them translate ids and leave out nodes that are not eligible.
 
 **The search.** Dijkstra's algorithm on the network's edges, sorted by tail, with a heap that
@@ -48,7 +49,7 @@ import numpy as np
 from numba import njit, prange
 
 from aperta.errors import DataError
-from aperta.network import Network, _as_offsets, _as_positions
+from aperta.network import Network, _as_offsets, _as_positions, _check_count
 
 # What `_Work.pos` says of a node that is not in the heap
 _UNSEEN, _SETTLED = -1, -2
@@ -77,11 +78,10 @@ class Feature(NamedTuple):
 
 
 class Found(NamedTuple):
-    """What `search` returns. The rows are the listed targets, in the order they were passed, or
-    for targets shared by all origins an array of origins x targets."""
+    """What `search` returns. The rows are the targets, in the order they were passed."""
 
     cost: np.ndarray  # inf: not reached
-    features: np.ndarray  # an array like `cost` for each feature; NaN: not reached
+    features: np.ndarray  # features x rows; NaN: not reached
     volume: np.ndarray | None  # per edge of the network, if weights were passed
 
 
@@ -107,10 +107,10 @@ class _Query(NamedTuple):
     origins: np.ndarray
     targets: np.ndarray  # of each origin, one after the other; if `shared`: of every origin
     offsets: np.ndarray  # the rows of origin i in the results: offsets[i] to offsets[i + 1]
-    shared: bool
+    shared: bool  # whether all origins have the same targets; then only those reached get a row
     limit: float
     volumes: bool  # whether volumes are wanted
-    target_weight: np.ndarray  # per row of the results, if `volumes`
+    target_weight: np.ndarray  # one per target, if `volumes`
 
 
 class _Reductions(NamedTuple):
@@ -131,7 +131,7 @@ class _Out(NamedTuple):
     volume: np.ndarray  # one row of edges per worker, to be added up
     edges: np.ndarray  # the edges of all routes, one route after the other; empty: not wanted
     route_offsets: np.ndarray  # read: the route of row r in `edges`, from its r-th value on
-    reached: np.ndarray  # if only targets reached get a row, which one it has; else empty
+    reached: np.ndarray  # if the targets are shared, which of them each row is; else empty
     n_reached: np.ndarray  # per origin, how many of its rows are then filled, from the first on
     repeated: np.ndarray  # per worker, the first origin that lists a target twice
 
@@ -155,7 +155,7 @@ def search(
     edge_weight,
     origins: np.ndarray,
     targets: np.ndarray,
-    offsets: np.ndarray | None = None,
+    offsets: np.ndarray,
     *,
     cutoff: float | None = None,
     features: Sequence[Feature] = (),
@@ -171,12 +171,11 @@ def search(
         targets: Node positions, no node twice for one origin: the targets of the first
             origin, then those of the second, and so on.
         offsets: Where the targets of each origin start, and at last where they end
-            (`len(origins) + 1` values). None: all origins share all targets.
+            (`len(origins) + 1` values).
         cutoff: Highest cost to search to, inclusive. None: no limit.
         features: What to reduce along each route. The sum of nothing is 0; the mean, minimum
             and maximum of nothing are NaN, as is a mean whose weights add up to 0.
-        target_weight: Trips per row of the result, to add up on the edges of its route; for
-            shared targets in the shape of the result (origins x targets) or flat.
+        target_weight: Trips to each target, to add up on the edges of its route.
         threads: None: as many as numba uses. The results do not depend on it, except for the
             rounding of volumes from weights that are not whole numbers.
 
@@ -184,16 +183,13 @@ def search(
         DataError: on edge weights that are negative or missing, or that add up to more than
             a float32 holds; on positions that are not in the network; on a cutoff that is
             negative or not a number; on offsets, feature values or target weights that do
-            not fit the other arguments; and on a target listed twice.
+            not fit the other arguments; on a target listed twice; and on `threads` that are
+            not a whole number from 1 up.
     """
     query = _query(net, origins, targets, offsets, cutoff, target_weight)
     out = _run(net, _graph(net, edge_weight), query, threads, _reductions(net, features))
-    shape = (len(origins), len(targets)) if offsets is None else (len(targets),)
-    return Found(
-        cost=out.cost.reshape(shape),
-        features=out.features.reshape(len(features), *shape),
-        volume=out.volume.sum(axis=0) if query.volumes else None,
-    )
+    volume = out.volume.sum(axis=0) if query.volumes else None
+    return Found(out.cost, out.features, volume)
 
 
 def reached(
@@ -217,12 +213,10 @@ def reached(
     def search_from(origins: np.ndarray, targets: np.ndarray) -> Iterator[Reached]:
         step = max(1, _BLOCK // (row_size * max(1, len(targets))))
         for some in np.split(origins, np.arange(step, len(origins), step)):
-            query = _query(net, some, targets, None, cutoff)
+            query = _query(net, some, targets, None, cutoff, shared=True)
             # In a variable, the room of these origins would still be there while the next get
             # theirs
-            yield _filled_rows(
-                query.offsets, _run(net, graph, query, threads, reductions, only_reached=True)
-            )
+            yield _filled_rows(query.offsets, _run(net, graph, query, threads, reductions))
 
     return search_from
 
@@ -283,43 +277,42 @@ def _graph(net: Network, edge_weight) -> _Graph:
     return _Graph(net._indptr, net._head, net._tail, weight, by_node)
 
 
-def _query(net: Network, origins, targets, offsets, cutoff=None, target_weight=None) -> _Query:
-    """The pairs of one call, checked, in the types the compiled code is made for. The arrays
-    are copies, since numba compiles once more for one that is read-only or not contiguous."""
+def _query(
+    net: Network, origins, targets, offsets, cutoff=None, target_weight=None, *, shared=False
+) -> _Query:
+    """The pairs of one call, checked, in the types the compiled code is made for. If `shared`,
+    all origins share all targets, and `offsets` is not read. The arrays are copies, since numba
+    compiles once more for one that is read-only or not contiguous."""
     n = len(net._node_id)
     origins = _as_positions(origins, n, "origins", np.int32)
     targets = _as_positions(targets, n, "targets", np.int32)
-    shared = offsets is None
     if shared:
         offsets = np.arange(len(origins) + 1, dtype=np.int64) * len(targets)
     else:
         offsets = _as_offsets(offsets, len(origins), len(targets))
     volumes = target_weight is not None
     target_weight = np.array(target_weight if volumes else [], np.float64)
-    if volumes:
-        # Flattened unchecked, a matrix of targets x origins would count on the wrong routes
-        result = (len(origins), len(targets)) if shared else (len(targets),)
-        if target_weight.shape not in (result, (offsets[-1],)):
-            raise DataError(
-                f"`target_weight` has the shape {target_weight.shape}; it needs one value per "
-                f"row of the result, in its shape {result}" + (" or flat." if shared else ".")
-            )
+    if volumes and target_weight.shape != targets.shape:
+        raise DataError(
+            f"`target_weight` has the shape {target_weight.shape}; it needs one value for each "
+            f"of the {len(targets)} targets."
+        )
     limit = np.asarray(np.inf if cutoff is None else cutoff)
     # Not `>= 0` is also true of NaN, which no cost is within
     if limit.ndim or limit.dtype.kind not in "iuf" or not limit >= 0:
         raise DataError(
             f"`cutoff` must be a number from 0 up, or None for no limit, not {cutoff!r}."
         )
-    return _Query(origins, targets, offsets, shared, float(limit), volumes, target_weight.ravel())
+    return _Query(origins, targets, offsets, shared, float(limit), volumes, target_weight)
 
 
-def _run(
-    net: Network, graph, query, threads, reductions, *, route_offsets=None, only_reached=False
-) -> _Out:
+def _run(net: Network, graph, query, threads, reductions, *, route_offsets=None) -> _Out:
     """Makes the arrays the searches write to, and runs them on up to `threads` workers."""
     if route_offsets is None:
         route_offsets = np.zeros(1, np.int64)
     n_origins, size = len(query.origins), query.offsets[-1]
+    if threads is not None:
+        _check_count(threads, "threads")
     # `threads=1` does not ask numba: that alone would start its threads
     n_workers = max(1, min(threads or numba.get_num_threads(), n_origins))
     out = _Out(
@@ -328,7 +321,7 @@ def _run(
         volume=np.zeros((n_workers, len(graph.head) if query.volumes else 0)),
         edges=np.empty(route_offsets[-1], np.int32),
         route_offsets=route_offsets,
-        reached=np.empty(size if only_reached else 0, np.int32),
+        reached=np.empty(size if query.shared else 0, np.int32),
         n_reached=np.zeros(n_origins, np.int64),
         repeated=np.full(n_workers, n_origins),
     )
@@ -406,7 +399,7 @@ def _worker(k, n_workers, graph, query, reductions, out):
                 return
         n_settled, n_open = _settle(graph, query.origins[i], len(own), query.limit, work)
         settled = work.order[:n_settled]
-        if len(out.reached):
+        if query.shared:
             out.n_reached[i] = _close_up(settled, own, work, out.reached[first:last])
             last = first + out.n_reached[i]
         out.cost[first:last] = np.inf
@@ -425,10 +418,10 @@ def _worker(k, n_workers, graph, query, reductions, out):
             work.dist[v], work.pos[v] = np.inf, _UNSEEN
         for v in work.heap[:n_open]:
             work.dist[v], work.pos[v] = np.inf, _UNSEEN
-        if len(out.reached):  # each target's row among all of them again, as `_mark` left it
+        if query.shared:  # each target's row among all of them again, as `_mark` left it
             for j in out.reached[first:last]:
                 work.slot[own[j]] = j
-        if not query.shared:
+        else:
             for v in own:
                 work.slot[v] = -1
 
