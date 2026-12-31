@@ -2,9 +2,9 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev-0.5]
   pull_request:
-    branches: [main]
+    branches: [main, dev-0.5]
 
 jobs:
   lint:
