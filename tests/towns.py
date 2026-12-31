@@ -1,5 +1,5 @@
 """What several test files share: the toy network of the hand-worked cases, random towns with their
-places and trips, and short ways to write down and read tables of pairs.
+places and trips, and short ways to write down tables of pairs and to read them and edge columns.
 """
 
 import geopandas as gpd
@@ -60,6 +60,17 @@ def by_street(net, values):
     """A Series on the index of `net.edges` as `{"AB": value, ...}`."""
     pd.testing.assert_index_equal(values.index, net.edges.index)
     return dict(zip(edge_names(net), values))
+
+
+def edge_ids(net):
+    """The `(u, v, key)` of each edge, in the order of `net.edges`."""
+    return list(net.edges[["u", "v", "key"]].itertuples(index=False, name=None))
+
+
+def by_edge(net, column):
+    """`{(u, v, key): value}` of an edge column, with None for a missing value."""
+    values = net.edges.set_index(["u", "v", "key"])[column].astype(object)
+    return values.where(values.notna(), None).to_dict()
 
 
 def random_town(rng):

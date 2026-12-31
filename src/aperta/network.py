@@ -1,8 +1,9 @@
 """The routing network: an immutable directed graph with stable ids and named columns.
 
-A `Network` is built once from node and edge arrays (`Network.from_arrays`) and never
-changed. Edge weights, features and results are columns: `with_node_columns` and
-`with_edge_columns` return a new `Network` that shares everything else with the old one.
+A `Network` is built once, from node and edge arrays (`Network.from_arrays`) or from a
+networkx graph (`Network.from_networkx`), and never changed. Edge weights, features and
+results are columns: `with_node_columns` and `with_edge_columns` return a new `Network` that
+shares everything else with the old one.
 
 **Ids and positions.** Callers name nodes by their ids and edges by `(u, v, key)`, or by
 the string `u:v:key` (an `edge_id`). Inside, nodes and edges are numbered by position, in
@@ -12,11 +13,13 @@ network it came from; `Network.fingerprint` identifies that network.
 
 import copy
 import hashlib
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Iterator, Mapping, Sequence
 from functools import cached_property
 from typing import Any
 
 import geopandas as gpd
+import networkx as nx
 import numpy as np
 import pandas as pd
 import pyproj
@@ -38,12 +41,13 @@ from aperta.errors import DataError
 # Names the network gives itself; a caller's column cannot have them.
 _RESERVED_COLUMNS = {
     "nodes": {"node_id", "eligible", "geometry"},
-    "edges": {"edge_id", "u", "v", "key"},
+    "edges": {"edge_id", "u", "v", "key", "reverse_of"},
 }
 
 
 class Network:
-    """An immutable directed network for routing. Build one with `Network.from_arrays`.
+    """An immutable directed network for routing. Build one with `Network.from_arrays` or
+    `Network.from_networkx`.
 
     Every edge is directed, from `u` to `v`; a two-way street is two edges. Parallel edges
     (same `u` and `v`, different `key`) and self-loops are kept.
@@ -64,15 +68,18 @@ class Network:
         tail: np.ndarray,
         head: np.ndarray,
         key: np.ndarray,
+        reverse_of: np.ndarray,
         node_columns: dict[str, Any],
         edge_columns: dict[str, Any],
     ):
         """Internal: takes over arrays that are already in the network's order (`tail` and
-        `head` are node positions, `tail` ascending)."""
+        `head` are node positions, `tail` ascending; `reverse_of` is the position of the edge
+        that is the other direction of the same street, -1 where none is known)."""
         self._crs = crs
         self._node_id = node_id
         self._x, self._y = x, y
         self._tail, self._head, self._key = tail, head, key
+        self._reverse_of = reverse_of
         self._indptr = np.searchsorted(tail, np.arange(len(node_id) + 1))
         self._eligible = _largest_component(tail, head, len(node_id))
         self._node_columns = node_columns
@@ -107,10 +114,13 @@ class Network:
                 None numbers the edges of each `(u, v)` 0, 1, ... in the order passed.
             crs: Coordinate reference system, in any form pyproj reads.
             node_columns: Further values per node, by name: numbers, booleans or strings
-                (stored as categories); a column without any value is stored as numbers,
-                all missing. Not named `node_id`, `eligible` or `geometry`.
+                (stored as categories). Integers with missing values are stored as floats, and
+                a column without any value as numbers, all missing. Not named `node_id`,
+                `eligible` or `geometry`.
             edge_columns: The same per edge, such as lengths, times and the caller's own edge
-                ids. Not named `edge_id`, `u`, `v` or `key`.
+                ids. Not named `edge_id`, `u`, `v`, `key` or `reverse_of`. The column `geometry`
+                holds the edges' lines: shapely LineStrings from `u` to `v` in the coordinates
+                of `crs`, or None for an edge without one.
 
         Returns:
             The network, with the node column `eligible` added: True for the nodes of the
@@ -121,7 +131,9 @@ class Network:
         Raises:
             DataError: on ids that are missing, repeated, of mixed types or unknown, on keys
                 that are missing, on coordinates that are missing or infinite, on arrays of
-                unequal length, and on reserved column names.
+                unequal length, on reserved column names, on columns of other values, on
+                booleans with missing values, on integers above 2**53 with missing values, and
+                on lines that carry another CRS than `crs` (a GeoSeries, a geometry column).
         """
         nodes = _node_index(node_id)
         tail, head = _positions(nodes, u, "node"), _positions(nodes, v, "node")
@@ -160,17 +172,88 @@ class Network:
                 f"`x` or `y` is missing or infinite for {nowhere.sum()} nodes, e.g. "
                 f"{list(nodes[node_order][nowhere][:3])}."
             )
+        crs = None if crs is None else pyproj.CRS.from_user_input(crs)
         return cls(
-            crs=None if crs is None else pyproj.CRS.from_user_input(crs),
+            crs=crs,
             node_id=nodes[node_order],
             x=x,
             y=y,
             tail=tail[edge_order],
             head=head[edge_order],
             key=key[edge_order],
+            reverse_of=np.full(m, -1),
             node_columns=_own_columns(node_columns, node_order, "nodes"),
-            edge_columns=_own_columns(edge_columns, edge_order, "edges"),
+            edge_columns=_own_columns(edge_columns, edge_order, "edges", crs),
         )
+
+    @classmethod
+    def from_networkx(cls, graph: nx.Graph) -> "Network":
+        """Build a network from a networkx graph of any class, such as one from OSMnx.
+
+        An edge of a directed graph stays one edge. An undirected edge `(u, v, key)` becomes two,
+        `(u, v, key)` and `(v, u, key)`, both with its attributes, and the network keeps the
+        link between them; a self-loop stays one edge. Values that differ by direction, such as
+        a climb, need a directed graph.
+
+        Args:
+            graph: Its nodes need the attributes `x` and `y`, and its CRS is the graph attribute
+                `crs`, as in OSMnx (none without it). Ids and keys are as in `from_arrays`; the
+                edges of a graph without parallel edges get the key 0.
+
+                Every other attribute becomes a column, with a missing value where a node or an
+                edge lacks it. Integers with missing values become floats (2 becomes 2.0). Two
+                kinds of values have to be on every node or edge: booleans, which cannot be
+                missing, and integers above 2**53, such as H3 ids, which a float cannot hold.
+
+                An attribute that is a list becomes the first element of the list. OSMnx makes
+                lists where it merges ways (`highway`, `maxspeed`, `osmid`), in an order that can
+                differ from one build of a graph to the next. If it matters which element is
+                taken, replace the lists on the graph first.
+
+                The edge attribute `geometry` is the line of an edge. In a directed graph it has
+                to lead from `u` to `v`. In an undirected one it can lead either way: each of the
+                two directions gets it turned so that its ends are nearest to that direction's
+                `u` and `v`.
+
+                Pass an undirected graph as it is, and make it undirected last.
+                `graph.to_directed()` gives one direction of each street a line that leads
+                backward, and `osmnx.project_graph` turns an undirected graph into a directed
+                one with each street in one direction only.
+
+        Raises:
+            DataError: as `from_arrays`.
+        """
+        nodes = _attribute_columns(list(graph.nodes.values()))
+        nowhere = [None] * len(graph)
+        x, y = nodes.pop("x", nowhere), nodes.pop("y", nowhere)
+        both_ways = graph.to_directed(as_view=True)  # an undirected edge once in each direction
+        if graph.is_multigraph():
+            edges = both_ways.edges(keys=True, data=True)
+        else:
+            edges = ((u, v, 0, attributes) for u, v, attributes in both_ways.edges(data=True))
+        # No list of the edges: on a national network it would hold about 1 GB to the end
+        u, v, key, attributes = tuple(zip(*edges)) or ((), (), (), ())
+        net = cls.from_arrays(
+            list(graph),
+            x,
+            y,
+            u,
+            v,
+            key,
+            crs=graph.graph.get("crs"),
+            node_columns=nodes,
+            edge_columns=_attribute_columns(attributes),
+        )
+        if not graph.is_directed():
+            other_way = net._edge_index.get_indexer(net._edge_index.swaplevel(0, 1))
+            net._reverse_of = np.where(net._tail == net._head, -1, other_way)
+            if "geometry" in net._edge_columns:
+                # Both directions of a street have the same line so far: turn it for one of them
+                lines = net._edge_columns["geometry"]
+                first = np.flatnonzero(net._tail < net._head)
+                turn = np.where(net._leads_back(first), first, net._reverse_of[first])
+                lines[turn] = shapely.reverse(lines[turn])
+        return net
 
     def __repr__(self) -> str:
         return (
@@ -204,14 +287,16 @@ class Network:
 
     @property
     def edges(self) -> pd.DataFrame:
-        """Edge table: one row per directed edge with `u`, `v`, `key` and every edge column.
-        The index is the edge's position; every per-edge result is a Series on it.
+        """Edge table: one row per directed edge with `u`, `v`, `key` and every edge column but
+        `geometry`, which `to_gdfs` returns. The index is the edge's position; every per-edge
+        result is a Series on it.
 
         A new copy on each access, so changing it does not change the network. On a large
         network with many columns, keep the table rather than asking for it in a loop.
         """
         ends = {"u": self._node_id[self._tail], "v": self._node_id[self._head]}
         columns = {**ends, "key": self._key, **self._edge_columns}
+        columns.pop("geometry", None)
         return pd.DataFrame(columns, index=pd.RangeIndex(len(self._key)), copy=True)
 
     @cached_property
@@ -231,6 +316,35 @@ class Network:
         for part in (self._tail, self._head, self._key):
             digest.update(part.astype("<i8").tobytes())
         return digest.hexdigest()
+
+    def to_networkx(self) -> nx.MultiDiGraph:
+        """The network as a networkx graph, in the form that OSMnx uses and `from_networkx` reads.
+
+        The nodes have their coordinates as `x` and `y`, the CRS is the graph attribute `crs`, and
+        every other column is an attribute, which a node or an edge without a value does not have.
+        Left out are `eligible` and the link between the two directions of a street, which are
+        the network's own.
+        """
+        graph = nx.MultiDiGraph(crs=self._crs)
+        # The coordinates come last, to win over a caller's column of the same name
+        nodes = _attribute_rows({**self._node_columns, "x": self._x, "y": self._y}, len(self._x))
+        graph.add_nodes_from(zip(self._node_id.tolist(), nodes))
+        ends = (self._node_id[self._tail].tolist(), self._node_id[self._head].tolist())
+        edges = _attribute_rows(self._edge_columns, len(self._key))
+        graph.add_edges_from(zip(*ends, self._key.tolist(), edges))
+        return graph
+
+    def to_gdfs(self) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
+        """The tables `nodes` and `edges` as GeoDataFrames, for maps and files.
+
+        The nodes are points. The edges have the lines of the edge column `geometry`, and a
+        straight line between its two nodes where an edge has none.
+        """
+        lines = self._edge_columns.get("geometry", np.full(len(self._key), None)).copy()
+        gap = shapely.is_missing(lines)
+        ends = np.column_stack([self._tail[gap], self._head[gap]])
+        lines[gap] = shapely.linestrings(self._x[ends], self._y[ends])
+        return self.nodes, gpd.GeoDataFrame(self.edges, geometry=lines, crs=self._crs)
 
     def with_node_columns(self, table: pd.DataFrame | None = None, /, **columns) -> "Network":
         """A new network with node columns added or replaced, joined by `node_id`.
@@ -282,10 +396,10 @@ class Network:
                 raise DataError("The table needs `edge_id`, or `u`, `v` and `key`, to join it by.")
             pos = self.edge_pos(table["edge_id"] if "edge_id" in table else table)
             rows = self._rows_in_order(pos, "edges")
-            added |= _own_columns(table.drop(columns=ids), rows, "edges")
+            added |= _own_columns(table.drop(columns=ids), rows, "edges", self._crs)
         for name, values in columns.items():
             self._check_order(values, name, "edges")
-        added |= _own_columns(columns, np.arange(len(self._key)), "edges")
+        added |= _own_columns(columns, np.arange(len(self._key)), "edges", self._crs)
         new = copy.copy(self)  # shares the arrays, and the id lookups built so far
         new._edge_columns = {**self._edge_columns, **added}
         return new
@@ -296,6 +410,8 @@ class Network:
         nodes = self._eligible
         edges = nodes[self._tail] & nodes[self._head]
         new_pos = np.cumsum(nodes) - 1
+        new_edge_pos = np.cumsum(edges) - 1
+        reverse_of = self._reverse_of[edges]  # both directions of a street stay, or neither
         return Network(
             self._crs,
             self._node_id[nodes],
@@ -304,6 +420,7 @@ class Network:
             new_pos[self._tail[edges]],
             new_pos[self._head[edges]],
             self._key[edges],
+            np.where(reverse_of < 0, -1, new_edge_pos[reverse_of]),
             {name: values[nodes] for name, values in self._node_columns.items()},
             {name: values[edges] for name, values in self._edge_columns.items()},
         )
@@ -365,6 +482,26 @@ class Network:
                 f"{list(self._edge_id_index[invalid][:3])}. Use `inf` to close an edge."
             )
         return weight
+
+    def _leads_back(self, edges: np.ndarray) -> np.ndarray:
+        """Whether the line of each of these edges (positions) leads from `v` to `u`, by the
+        distances of its ends from the two nodes. False where they do not tell (a closed line, or
+        two nodes at one place) and for an edge without a line."""
+        # On coordinates: a point object for each end of each line takes several GB on a
+        # national network
+        lines = self._edge_columns["geometry"][edges]
+        count = shapely.get_num_coordinates(lines)
+        drawn = count > 0  # not for an edge without a line, or with an empty one
+        last = np.cumsum(count)[drawn] - 1
+        xy = shapely.get_coordinates(lines)  # of all lines, one after the other
+        start, end = xy[last - count[drawn] + 1], xy[last]
+        tail, head = self._tail[edges[drawn]], self._head[edges[drawn]]
+        u, v = (np.column_stack([self._x[nodes], self._y[nodes]]) for nodes in (tail, head))
+        ahead = np.hypot(*(start - u).T) + np.hypot(*(end - v).T)
+        back = np.hypot(*(start - v).T) + np.hypot(*(end - u).T)
+        leads_back = np.zeros(len(edges), dtype=bool)
+        leads_back[drawn] = back < ahead
+        return leads_back
 
     def _rows_in_order(self, pos: np.ndarray, what: str) -> np.ndarray:
         """The table row of each node or edge, given the position of each row; raises unless
@@ -447,8 +584,29 @@ def _ids_as_columns(table: pd.DataFrame, names: list[str]) -> pd.DataFrame:
     return table.reset_index(level=levels) if levels else table
 
 
-def _own_columns(columns, order: np.ndarray, what: str) -> dict:
-    """Copies of the caller's columns of the "nodes" or "edges", in the network's order."""
+def _attribute_columns(rows: Sequence[dict]) -> dict[str, list]:
+    """The attributes of a graph's nodes or edges as columns, with None where one lacks an
+    attribute, and the first element of a list for the list."""
+    columns: dict[str, list] = defaultdict(lambda: [None] * len(rows))
+    for i, attributes in enumerate(rows):
+        for name, value in attributes.items():
+            if isinstance(value, list):
+                value = value[0] if value else None
+            columns[name][i] = value
+    return columns
+
+
+def _attribute_rows(columns: dict[str, Any], n: int) -> Iterator[dict]:
+    """The columns of the nodes or edges as a dict for each of the `n` of them, without the
+    missing values."""
+    lists = [_as_objects(values).tolist() for values in columns.values()]
+    for _, *row in zip(range(n), *lists):  # `range(n)`: a dict for each also without columns
+        yield {name: value for name, value in zip(columns, row) if value is not None}
+
+
+def _own_columns(columns, order: np.ndarray, what: str, crs: pyproj.CRS | None = None) -> dict:
+    """Copies of the caller's columns of the "nodes" or "edges", in the network's order. `crs` is
+    the network's, which the lines of the edges have to be in."""
     out = {}
     for name, values in ({} if columns is None else columns).items():
         if not isinstance(name, str):
@@ -456,8 +614,38 @@ def _own_columns(columns, order: np.ndarray, what: str) -> dict:
         if name in _RESERVED_COLUMNS[what]:
             raise DataError(f"A column of the {what} cannot be named `{name}`: aperta uses it.")
         _check_length(values, len(order), name, what)
-        out[name] = _as_column(values, name)[order]
+        # On the nodes, `geometry` is a reserved name
+        column = _as_lines(values, crs) if name == "geometry" else _as_column(values, name)
+        out[name] = column[order]
     return out
+
+
+def _as_lines(values, crs: pyproj.CRS | None) -> np.ndarray:
+    """The edge column `geometry` as an array of lines, with None where an edge has none. Raises
+    on lines that say they are in another coordinate system than `crs`, the network's."""
+    # The CRS is on the array of a geometry column, also in a plain table; lines in a list or
+    # an array of objects have none
+    own = getattr(getattr(values, "array", values), "crs", None)
+    if own is not None and own != crs:
+        raise DataError(
+            f"The edge column `geometry` is in {_crs_name(own)} and the network in "
+            f"{_crs_name(crs)}. Bring them into one coordinate system with `to_crs`."
+        )
+    lines = _as_objects(values)
+    others = {type(line) for line in lines} - {shapely.LineString, type(None)}
+    if others:
+        raise DataError(
+            "The edge column `geometry` must hold LineStrings, or None for an edge without one, "
+            f"not a {others.pop().__name__}."
+        )
+    return lines
+
+
+def _as_objects(values) -> np.ndarray:
+    """A copy of the values as an array of Python objects, with None for a missing one."""
+    objects = np.array(values, dtype=object)
+    objects[pd.isna(objects)] = None
+    return objects
 
 
 def _adjacency(tail: np.ndarray, head: np.ndarray, n: int) -> csr_matrix:

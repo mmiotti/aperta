@@ -21,6 +21,7 @@ from geopandas.testing import assert_geodataframe_equal
 
 import aperta as ap
 from aperta.errors import DataError
+from tests.towns import by_edge
 
 NODE_ID = [10, 20, 30, 40, 50]
 X = [0.0, 100.0, 100.0, 0.0, 0.0]
@@ -61,11 +62,6 @@ def toy_arrays(edge_ids=None):
 
 def toy_network():
     return ap.Network.from_arrays(**toy_arrays())
-
-
-def by_edge(net, column):
-    """`{(u, v, key): value}` of an edge column."""
-    return net.edges.set_index(["u", "v", "key"])[column].to_dict()
 
 
 class FromArraysTests(unittest.TestCase):
@@ -243,7 +239,7 @@ class EdgeIdentityTests(unittest.TestCase):
                 ap.Network.from_arrays([1, 2], [0, 1], [0, 0], [1], [v])
 
     def test_reserved_column_names_raise(self):
-        for name in ("edge_id", "u", "v", "key"):
+        for name in ("edge_id", "u", "v", "key", "reverse_of"):
             arrays = toy_arrays()
             arrays["edge_columns"][name] = range(10)
             with self.subTest(name=name), self.assertRaisesRegex(DataError, name):
@@ -380,7 +376,7 @@ class EdgeColumnTests(unittest.TestCase):
 
     def test_reserved_names_raise(self):
         net = toy_network()
-        for name in ("edge_id", "u", "v", "key"):
+        for name in ("edge_id", "u", "v", "key", "reverse_of"):
             with self.subTest(name), self.assertRaisesRegex(DataError, name):
                 net.with_edge_columns(**{name: np.zeros(10)})
         u, v, key = (net.edges[name].astype(str) for name in ("u", "v", "key"))
@@ -429,6 +425,36 @@ class EdgeColumnTests(unittest.TestCase):
         for values in ([True] * 9 + [None], pd.array([True] * 9 + [None], dtype="boolean")):
             with self.assertRaisesRegex(DataError, "`a`.*gaps"):
                 toy_network().with_edge_columns(a=values)
+
+    def test_numbers_with_gaps_are_floats_however_the_gap_is_written(self):
+        for gap in (None, np.nan, pd.NA):
+            for number in (2, 2.5):
+                values = [number] * 9 + [gap]
+                for form in (values, np.array(values, dtype=object)):
+                    with self.subTest(gap=gap, number=number, form=type(form)):
+                        column = toy_network().with_edge_columns(a=form).edges["a"]
+                        self.assertEqual(column.dtype, np.float64)
+                        self.assertEqual(column[:9].tolist(), [number] * 9)
+                        self.assertTrue(np.isnan(column[9]))
+
+    def test_large_integers_that_would_become_floats_raise(self):
+        # An H3 id: as a float it is 631243922056054784, which is another cell
+        cell = 631_243_922_056_054_783
+        whole = toy_network().with_edge_columns(a=[cell] * 10)
+        self.assertEqual(whole.edges["a"].tolist(), [cell] * 10)
+        for values in (
+            [cell] * 9 + [None],
+            [-cell] * 9 + [np.nan],
+            [cell] * 9 + [pd.NA],
+            [cell] * 9 + [0.5],
+            pd.array([cell] * 9 + [None], dtype="Int64"),
+        ):
+            with self.subTest(values[-1]), self.assertRaisesRegex(DataError, r"`a`.*2\*\*53"):
+                toy_network().with_edge_columns(a=values)
+        # Floats of that size are what the caller has, also beside an integer
+        floats = [1e20, np.inf, None, 3, *[0.5] * 6]
+        column = toy_network().with_edge_columns(a=floats).edges["a"]
+        self.assertEqual(column[:2].tolist(), [1e20, np.inf])
 
 
 class NodeColumnTests(unittest.TestCase):

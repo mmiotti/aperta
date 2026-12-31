@@ -27,14 +27,7 @@ from aperta.routing import (
     tiered_path_costs,
 )
 from aperta.traffic_flows import _bin_adjusted_scores
-from tests.towns import by_pair, random_town, town_homes, town_trips
-
-
-def graph_of(edges):
-    """The table of a network's edges as a networkx graph, on which 0.4 works."""
-    return nx.from_pandas_edgelist(
-        edges, "u", "v", edge_attr=True, edge_key="key", create_using=nx.MultiDiGraph
-    )
+from tests.towns import by_pair, edge_ids, random_town, town_homes, town_trips
 
 
 def old_by_pair(pairs, values):
@@ -59,8 +52,7 @@ class RouteTests(unittest.TestCase):
         some = nodes[nodes["eligible"]].sample(200, random_state=3)
         points = some.geometry.translate(*rng.uniform(-40, 40, 2)).set_axis(range(1000, 1200))
         cls.cells = gpd.GeoDataFrame({"node_id": some.index}, geometry=points, index=points.index)
-        cls.graph = graph_of(cls.net.edges)
-        nx.set_node_attributes(cls.graph, nodes["signal"].to_dict(), "signal")
+        cls.graph = cls.net.to_networkx()
         cls.old_pairs = get_pairs(cls.cells, r_cells=500)
         cls.pairs = ap.od.flat(cls.cells, cls.cells, 500)
 
@@ -133,6 +125,32 @@ class RouteTests(unittest.TestCase):
                 np.testing.assert_allclose([found[p] for p in pairs], expected, rtol=1e-6)
 
 
+class NetworkxTests(unittest.TestCase):
+    """`route` on `Network.from_networkx(graph)` against the routing of 0.4 on the graph itself."""
+
+    def test_costs_on_a_directed_and_on_an_undirected_graph(self):
+        town = random_town(np.random.default_rng(6))
+        directed = town.to_networkx()
+        # Each of its edges leads both ways, so there are up to four between two crossings
+        undirected = nx.MultiGraph()
+        undirected.add_nodes_from(directed.nodes(data=True))
+        undirected.add_edges_from(directed.edges(data=True))
+        reached = []
+        for graph in (directed, undirected):
+            net = ap.Network.from_networkx(graph)
+            nodes = net.nodes
+            some = nodes[nodes["eligible"]].sample(150, random_state=6)
+            old_pairs = get_pairs(some.assign(node_id=some.index), r_cells=600)
+            old = old_by_pair(old_pairs, tiered_path_costs(graph, old_pairs, "time"))
+            found = by_pair(route(net, ap.od.flat(some, some, 600), edge_weight="time"))
+            self.assertGreater(len(old), 4000)
+            self.assertEqual(set(found), set(old))
+            np.testing.assert_allclose([found[pair] for pair in old], list(old.values()), rtol=1e-6)
+            reached.append(np.isfinite(list(old.values())).mean())
+        self.assertGreater(len(net.edges), 1.9 * len(town.edges))
+        self.assertGreater(min(reached), 0.5)
+
+
 class DoorToDoorTests(unittest.TestCase):
     """`door_to_door` against the reindexing and the overheads of 0.4: 400 homes, several of them
     at one node and some without one, and the homes within 400 m of each."""
@@ -145,7 +163,7 @@ class DoorToDoorTests(unittest.TestCase):
         node_pairs = TieredODNodePairs(cells_to_cells=dict(zip(nodes.orig_ids, dests)))
         old_pairs, old_costs = reindex_by_geo_unit(
             node_pairs,
-            tiered_path_costs(graph_of(net.edges), node_pairs, "time"),
+            tiered_path_costs(net.to_networkx(), node_pairs, "time"),
             homes,
             cell_node_column="node_id",
         )
@@ -232,12 +250,13 @@ class EdgeVolumeTests(unittest.TestCase):
         net = random_town(rng)
         nodes, trips = town_trips(net, 120, rng)
         ends = trips[["orig", "dest"]].map(nodes.get).dropna().astype(int)
-        edges = net.edges
         sample = ends.groupby("orig")["dest"].apply(list).to_dict()
-        graph = graph_of(edges[np.isfinite(edges["time"])])
+        graph = net.to_networkx()
+        closed = [e for e in graph.edges(keys=True, data="time") if np.isinf(e[3])]
+        graph.remove_edges_from(closed)
         old = get_nested_edge_betweenness(graph, sample, "time")
         volumes = edge_volumes(net, ends.assign(weight=1), edge_weight="time")
-        found = dict(zip(edges[["u", "v", "key"]].itertuples(index=False, name=None), volumes))
+        found = dict(zip(edge_ids(net), volumes))
         self.assertGreater(len(old), 500)
         self.assertEqual({edge: n for edge, n in found.items() if n > 0}, old.to_dict())
 

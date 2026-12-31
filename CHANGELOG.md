@@ -16,6 +16,12 @@ changes may occur in 0.x releases.
   faster, so values are looked up by id; `fingerprint` identifies that order. The node column
   `eligible` marks the largest strongly connected component, `prune` drops the rest, and
   `network.eligible_nodes` gives the component that is left when edges are closed.
+- `Network.from_networkx`: a network from a networkx graph, directed or not, such as OSMnx returns
+  it. Attributes become columns, and a list, which OSMnx makes where it merges ways, becomes its
+  first element. An undirected edge becomes two directed ones, with its line turned around for the
+  second. `Network.to_networkx` gives a directed graph back, in the form that OSMnx reads.
+- The edge column `geometry` holds the lines of the edges. `Network.to_gdfs` returns the nodes and
+  the edges as GeoDataFrames, with a straight line for an edge that has none.
 - `routing.route`: costs on a `Network` for pairs of places, on several threads, with an optional
   cutoff. `snap=` gives the node of each place; places that share a node are searched once. The
   result is a table between nodes, without the time between a place and its node. An `inf` edge
