@@ -24,6 +24,15 @@ import shapely
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, reverse_cuthill_mckee
 
+from aperta._checks import (
+    _as_column,
+    _as_numbers,
+    _check_length,
+    _check_none_missing,
+    _crs_name,
+    _positions,
+    _unique_ids,
+)
 from aperta.errors import DataError
 
 # Names the network gives itself; a caller's column cannot have them.
@@ -123,6 +132,8 @@ class Network:
         elif len(key):
             if pd.api.types.infer_dtype(key, skipna=False) != "integer":
                 raise DataError("`key` must hold integers, the numbers of parallel edges.")
+            # `infer_dtype` does not see missing values in an array with a type of its own
+            # (`Int64`): there it answers from the type alone
             _check_none_missing(pd.Index(key), "key")
         key = np.asarray(key).astype(np.int64)
         _check_length(key, m, "key", "edges")
@@ -425,74 +436,6 @@ def _node_index(node_id) -> pd.Index:
     return nodes
 
 
-def _unique_ids(ids: pd.Index, name: str) -> pd.Index:
-    """The ids in the form `_positions` searches; raises on ids missing or repeated."""
-    _check_none_missing(ids, name)
-    ids = ids.infer_objects()
-    if ids.dtype.kind in "iu":  # a nullable type as the plain one, which `_positions` casts to
-        ids = ids.astype(getattr(ids.dtype, "numpy_dtype", ids.dtype))
-    if not ids.is_unique:
-        raise DataError(f"`{name}` repeats ids, e.g. {list(ids[ids.duplicated()][:3])}.")
-    return ids
-
-
-def _check_none_missing(values: pd.Index, name: str) -> None:
-    """Raises on missing values. `infer_dtype` does not see them in an array with a type of
-    its own (`str`, `string`, `Int64`): there it answers from the type alone."""
-    missing = np.asarray(values.isna())
-    if missing.any():
-        raise DataError(
-            f"`{name}` has missing values: {missing.sum()} of them, the first at position "
-            f"{missing.argmax()}."
-        )
-
-
-def _positions(index: pd.Index, ids, what: str, where: str = "the network") -> np.ndarray:
-    """Position of each id in `index`; raises on ids that are not in it."""
-    ids = pd.Index(ids)
-    if isinstance(ids.dtype, pd.CategoricalDtype):  # as the values the categories stand for
-        ids = pd.Index(np.asarray(ids))
-    if index.dtype.kind in "iu" and ids.dtype != index.dtype:
-        integers, exact = _as_integers(ids, index.dtype, what)
-        pos = np.where(exact, index.get_indexer(integers), -1)
-    else:
-        pos = index.get_indexer(ids)
-    missing = ids[pos < 0]
-    if len(missing):
-        raise DataError(
-            f"{len(missing)} {what} ids not in {where}, e.g. {list(missing[:3])}; its ids "
-            f"look like {list(index[:3])}."
-        )
-    return pos
-
-
-def _as_integers(ids: pd.Index, dtype: np.dtype, what: str) -> tuple[np.ndarray, np.ndarray]:
-    """`ids` as integers of `dtype`, and whether each of them is such an integer exactly.
-
-    pandas compares integers with floats, and with integers of some other types, as
-    floats, which cannot tell large integers apart: an id would find its neighbor.
-    """
-    ids = ids.infer_objects()  # numbers held as Python objects
-    if ids.dtype.kind not in "iuf":
-        return np.zeros(len(ids), dtype), np.zeros(len(ids), dtype=bool)
-    exact = ~np.asarray(ids.isna())
-    values = ids.to_numpy(dtype=getattr(ids.dtype, "numpy_dtype", ids.dtype), na_value=0)
-    if values.dtype.kind == "f":
-        bits = np.finfo(values.dtype).nmant + 1  # 53 for float64, 24 for float32
-        whole = np.isfinite(values) & (values == np.floor(values))
-        if (np.abs(values[whole]) >= 2.0**bits).any():
-            raise DataError(
-                f"The {what} ids are floats, which cannot tell integers above 2**{bits} apart. "
-                "Pass them as integers (a missing value turns integers into floats)."
-            )
-        exact &= whole
-        values = np.where(whole, values, 0).astype(np.int64)
-    # Out of the range of `dtype` the cast wraps around: to another number or another sign
-    integers = values.astype(dtype)
-    exact &= (integers.astype(values.dtype) == values) & ((integers < 0) == (values < 0))
-    return integers, exact
-
-
 def _ids_as_columns(table: pd.DataFrame, names: list[str]) -> pd.DataFrame:
     """The table with those of `names` that are index levels turned into columns."""
     if not isinstance(table, pd.DataFrame):
@@ -515,74 +458,6 @@ def _own_columns(columns, order: np.ndarray, what: str) -> dict:
         _check_length(values, len(order), name, what)
         out[name] = _as_column(values, name)[order]
     return out
-
-
-def _as_column(values, name: str) -> np.ndarray | pd.Categorical:
-    """A column as numbers or booleans, or as categorical codes for strings."""
-    series = pd.Series(values).infer_objects()
-    kind = pd.api.types.infer_dtype(series)
-    if kind == "empty":  # no value on any row, or no rows: numbers that are all missing
-        return np.full(len(series), np.nan)
-    if kind in ("string", "categorical"):
-        return pd.Categorical(series)
-    array = series.to_numpy()
-    if array.dtype.kind in "biuf":
-        return array
-    if kind == "boolean":
-        raise DataError(
-            f"Column `{name}` holds booleans with gaps, and a boolean cannot be missing. Fill "
-            "the gaps, or pass the column as numbers (1, 0 and NaN)."
-        )
-    raise DataError(f"Column `{name}` must hold numbers, booleans or strings.")
-
-
-def _as_numbers(values, name: str, dtype: type | None = np.float64) -> np.ndarray:
-    """A copy of a column as `dtype` (None: as it is); raises on strings and categories."""
-    column = _as_column(values, name)
-    if isinstance(column, pd.Categorical):
-        raise DataError(f"`{name}` holds text or categories, not numbers.")
-    return np.array(column, dtype)
-
-
-def _as_positions(values, size: int, name: str, dtype: type) -> np.ndarray:
-    """`values` as a new array of `dtype`; raises unless they are positions below `size`."""
-    values = np.asarray(values)
-    if values.shape == (0,):  # an empty list has no type of its own
-        return np.empty(0, dtype)
-    flat_integers = values.ndim == 1 and values.dtype.kind in "iu"
-    if not flat_integers or values.min() < 0 or values.max() >= size:
-        raise DataError(
-            f"`{name}` must be a flat array of positions: integers from 0 to {size - 1}."
-        )
-    return values.astype(dtype)
-
-
-def _as_offsets(offsets, n_origins: int, n_pairs: int) -> np.ndarray:
-    """`offsets` as a new array; raises unless they divide the pairs among the origins."""
-    offsets = _as_positions(offsets, n_pairs + 1, "offsets", np.int64)
-    fits = len(offsets) == n_origins + 1 and offsets[0] == 0 and offsets[-1] == n_pairs
-    if not fits or (np.diff(offsets) < 0).any():
-        raise DataError(
-            "`offsets` must have one value per origin and one more, rising from 0 to the "
-            "number of pairs."
-        )
-    return offsets
-
-
-def _check_length(values, n: int, name: str, what: str) -> None:
-    if not pd.api.types.is_list_like(values):
-        raise DataError(f"`{name}` must hold one value for each of {n} {what}, not {values!r}.")
-    if len(values) != n:
-        raise DataError(f"`{name}` has {len(values)} values for {n} {what}.")
-
-
-def _check_count(n: int, name: str, least: int = 1) -> None:
-    if not (isinstance(n, (int, np.integer)) and n >= least):
-        raise DataError(f"`{name}` must be a whole number from {least} up, not {n!r}.")
-
-
-def _crs_name(crs: pyproj.CRS | None) -> str:
-    return "no CRS" if crs is None else crs.to_string()
 
 
 def _adjacency(tail: np.ndarray, head: np.ndarray, n: int) -> csr_matrix:

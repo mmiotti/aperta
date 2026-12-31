@@ -20,23 +20,25 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any
 
-import geopandas as gpd
 import numpy as np
 import pandas as pd
 from numba import njit
 from scipy.spatial import KDTree
 
-from aperta.errors import DataError
-from aperta.network import (
-    Network,
+from aperta._checks import (
     _as_numbers,
     _as_offsets,
     _as_positions,
     _check_length,
+    _check_size,
     _crs_name,
+    _layer_ids,
+    _places,
     _positions,
     _unique_ids,
 )
+from aperta.errors import DataError
+from aperta.network import Network
 
 # About how many pairs of places are listed at a time, on the way to pairs of nodes
 _CHUNK = 5_000_000
@@ -461,48 +463,6 @@ def all_reached(orig, dest=None) -> _AllReached:
     return _AllReached(orig_ids, orig_ids if dest is None else _layer_ids(dest, "dest"))
 
 
-def _layer_ids(layer: pd.DataFrame | pd.Series, end: str) -> pd.Index:
-    """The ids of a layer: a copy of its index."""
-    if not isinstance(layer, (pd.DataFrame, pd.Series)):
-        raise DataError(
-            f"`{end}` must be a table or a Series indexed by the ids of the places, not a "
-            f"{type(layer).__name__}."
-        )
-    return _unique_ids(pd.Index(layer.index, copy=True), end)
-
-
-def _place_ids(values: pd.Series, name: str) -> pd.Index:
-    """The ids of the places that a Series has a value for."""
-    if not isinstance(values, pd.Series):
-        raise DataError(
-            f"`{name}` must be a Series indexed by the ids of the places, not a "
-            f"{type(values).__name__}."
-        )
-    return _unique_ids(values.index, name)
-
-
-def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
-    """Ids and coordinates (one row per place) of a layer."""
-    if not isinstance(layer, (gpd.GeoDataFrame, gpd.GeoSeries)):
-        raise DataError(
-            f"`{end}` must be a GeoDataFrame or a GeoSeries, not a {type(layer).__name__}."
-        )
-    if layer.crs is not None and layer.crs.is_geographic:
-        raise DataError(
-            f"`{end}` is in {_crs_name(layer.crs)}, in degrees, which are no distances. Project "
-            "it with `to_crs`."
-        )
-    ids = _layer_ids(layer, end)
-    centroids = layer.geometry.centroid
-    xy = np.column_stack([centroids.x.to_numpy(float), centroids.y.to_numpy(float)])
-    nowhere = ~np.isfinite(xy).all(axis=1)
-    if nowhere.any():
-        raise DataError(
-            f"{nowhere.sum()} places of `{end}` have no geometry, e.g. {list(ids[nowhere][:3])}."
-        )
-    return ids, xy
-
-
 def _snapped(
     node_ids: pd.Index, ids: pd.Index, snap, end: str, where: str = "the network"
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -648,25 +608,6 @@ def _check_pairs(pairs) -> None:
         raise DataError(
             "`pairs` must come from a builder such as `od.flat`, or be an ODTable, not a "
             f"{type(pairs).__name__}."
-        )
-
-
-def _check_size(
-    n: float,
-    limit: float | None,
-    item_size: int,
-    how_exact: str = "",
-    advice: str = "Pass fewer pairs",
-    what: str = "pairs",
-) -> None:
-    """Raises if a result has more pairs, or more of another `what`, than the limit of the call,
-    its argument `max_<what>`. `item_size` is the number of bytes for each, and `how_exact` a word
-    before the numbers, such as "about "."""
-    if limit is not None and n > limit:
-        raise DataError(
-            f"The result would have {how_exact}{n:,.0f} {what} and take {how_exact}"
-            f"{n * item_size / 1e9:,.1f} GB. {advice}, or raise the limit (`max_{what}`, now "
-            f"{limit:,.0f})."
         )
 
 

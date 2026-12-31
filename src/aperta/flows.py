@@ -61,9 +61,17 @@ import pandas as pd
 from numba import njit
 
 from aperta import _kernel
+from aperta._checks import (
+    _as_numbers,
+    _as_weights,
+    _check_columns,
+    _check_count,
+    _place_ids,
+    _positions,
+)
 from aperta.errors import DataError
-from aperta.network import Network, _as_numbers, _check_count, _positions
-from aperta.od import ODTable, _node_pairs, _place_ids
+from aperta.network import Network
+from aperta.od import ODTable, _node_pairs
 
 # The random stream of each function
 _ORIGINS, _DESTINATIONS, _MOVES = 0, 1, 2
@@ -543,26 +551,8 @@ def _keep_or_move(place, n_places, base, scenario, first, members, bins, u):
     return pos, factor
 
 
-def _as_weights(values, name: str, ids: pd.Index | pd.Series) -> np.ndarray:
-    """`values` as weights; raises on one that is negative, missing or infinite. `ids` are those
-    of the places or edges they belong to."""
-    weight = _as_numbers(values, name)
-    invalid = ~((weight >= 0) & (weight < np.inf))
-    if invalid.any():
-        raise DataError(
-            f"`{name}` has {invalid.sum()} values that are negative, missing or infinite, e.g. "
-            f"for {list(ids[invalid].unique()[:3])}."
-        )
-    return weight
-
-
 def _as_bins(bins) -> np.ndarray:
     edges = _as_numbers(bins, "bins")
     if len(edges) < 2 or not (edges[1:] >= edges[:-1]).all():  # not true of a missing one
         raise DataError("`bins` must hold two edges or more, none of them below the one before.")
     return edges
-
-
-def _check_columns(table: pd.DataFrame, name: str, columns: list[str]) -> None:
-    if not isinstance(table, pd.DataFrame) or not set(columns) <= set(table):
-        raise DataError(f"`{name}` must be a table with the columns `{'`, `'.join(columns)}`.")

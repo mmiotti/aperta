@@ -8,17 +8,9 @@ import numpy as np
 import pandas as pd
 from numba import njit
 
+from aperta._checks import _as_numbers, _check_size, _place_ids, _positions
 from aperta.errors import DataError
-from aperta.network import _as_numbers, _positions
-from aperta.od import (
-    ODTable,
-    _access_points,
-    _AllReached,
-    _check_size,
-    _chunks,
-    _Joined,
-    _place_ids,
-)
+from aperta.od import ODTable, _access_points, _AllReached, _chunks, _Joined
 
 
 def door_to_door(

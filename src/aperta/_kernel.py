@@ -48,8 +48,9 @@ import numba
 import numpy as np
 from numba import njit, prange
 
+from aperta._checks import _as_offsets, _as_positions, _check_count
 from aperta.errors import DataError
-from aperta.network import Network, _as_offsets, _as_positions, _check_count
+from aperta.network import Network
 
 # What `_Work.pos` says of a node that is not in the heap
 _UNSEEN, _SETTLED = -1, -2

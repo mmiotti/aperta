@@ -47,13 +47,13 @@ import numpy as np
 import pandas as pd
 
 from aperta import _kernel
+from aperta._checks import _as_numbers, _check_length, _check_size
 from aperta.errors import DataError
-from aperta.network import Network, _as_numbers, _check_length
+from aperta.network import Network
 from aperta.od import (
     ODTable,
     _add_by_row,
     _AllReached,
-    _check_size,
     _merged,
     _node_layers,
     _node_pairs,
