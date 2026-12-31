@@ -9,6 +9,7 @@ import shapely
 
 import aperta as ap
 from aperta.errors import DataError
+from tests.towns import layer
 
 
 def toy_table():
@@ -108,12 +109,6 @@ class ODTableTests(unittest.TestCase):
         text = repr(toy_table())
         for part in ("3 origins", "4 destinations", "5 pairs", "minutes", "is_open"):
             self.assertIn(part, text)
-
-
-def layer(places, crs="EPSG:2056"):
-    """A layer of points from `{id: (x, y)}`."""
-    x, y = zip(*places.values()) if places else ((), ())
-    return gpd.GeoDataFrame(index=list(places), geometry=gpd.points_from_xy(x, y), crs=crs)
 
 
 def listed(pairs):

@@ -1,7 +1,7 @@
 """Tests for the routing functions that answer row by row: `aperta.routing.route_set` with the
 `RouteSet` it returns, and `aperta.routing.one_to_one`.
 
-The hand-worked cases use the toy network of `test_route` (one-way edges, with their times):
+The hand-worked cases use the toy network of `tests/towns.py` (one-way edges, with their times):
 
     E --1--> A --2--> B --2--> C --1--> D
              A -------5------> C              the direct way is slower than the one over B
@@ -21,14 +21,20 @@ import aperta as ap
 from aperta import RouteFeature, _kernel
 from aperta.errors import DataError
 from aperta.routing import one_to_one, route, route_set
-from tests.test_kernel import edge_names, scipy_costs
-from tests.test_route import INF, NAN, TIME, by_pair, pairs_of, random_town, toy_network
-
-
-def trips_of(*pairs, **columns):
-    """A table of trips from pairs such as "AD", on an index that is not the row number."""
-    orig, dest = zip(*pairs)
-    return pd.DataFrame({"orig": orig, "dest": dest, **columns}, index=range(70, 70 + len(orig)))
+from tests.towns import (
+    INF,
+    NAN,
+    TIME,
+    by_pair,
+    by_street,
+    edge_names,
+    pairs_of,
+    random_town,
+    scipy_costs,
+    town_trips,
+    toy_network,
+    trips_of,
+)
 
 
 def each_route(routes):
@@ -41,22 +47,6 @@ def streets(net, routes):
     """The edges of each route by their two ends, such as "AB BC"; None: no route."""
     names = edge_names(net)
     return [None if on is None else " ".join(names.iloc[on]) for on in each_route(routes)]
-
-
-def by_street(net, values):
-    """A Series on the index of `net.edges` as `{"AB": value, ...}`."""
-    pd.testing.assert_index_equal(values.index, net.edges.index)
-    return dict(zip(edge_names(net), values))
-
-
-def town_trips(net, n_places, rng):
-    """The nodes of some places, several at one node and every 50th without one, and 2,000 trips
-    between the places."""
-    eligible = net.nodes.index[net.nodes["eligible"]]
-    nodes = pd.Series(rng.choice(eligible, n_places), 1000 + np.arange(n_places)).astype(float)
-    nodes[::50] = NAN
-    ends = {end: rng.choice(nodes.index, 2000) for end in ("orig", "dest")}
-    return nodes, pd.DataFrame({**ends, "weight": rng.integers(1, 9, 2000) * 1.0})
 
 
 class RouteTests(unittest.TestCase):
@@ -398,8 +388,8 @@ class TownTests(unittest.TestCase):
         self.assertEqual((len(routes.edges), routes.offsets.tolist()), (0, [0]))
         self.assertEqual(routes.edge_counts(none["weight"]).sum(), 0)
         self.assertEqual(routes.sum_over("length").tolist(), [])
-        table = one_to_one(self.net, [], [], edge_weight="time", features=[RouteFeature("one")])
-        self.assertEqual((list(table), len(table)), (["time_net", "one"], 0))
+        table = one_to_one(self.net, [], [], edge_weight="time", features=[RouteFeature("length")])
+        self.assertEqual((list(table), len(table)), (["time_net", "length"], 0))
 
 
 if __name__ == "__main__":

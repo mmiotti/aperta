@@ -1,7 +1,7 @@
 """Tests for what `aperta.flows` makes of a sample of trips on a network: the volume of each edge,
 the congestion index, and the assignment with feedback.
 
-The hand-worked cases use the toy network of `test_route` (one-way edges, with their times):
+The hand-worked cases use the toy network of `tests/towns.py` (one-way edges, with their times):
 
     E --1--> A --2--> B --2--> C --1--> D
              A -------5------> C              the direct way is slower than the one over B
@@ -13,7 +13,6 @@ Nothing leads to E, so E is not eligible.
 import unittest
 from unittest import mock
 
-import networkx as nx
 import numpy as np
 import pandas as pd
 
@@ -21,11 +20,19 @@ import aperta as ap
 from aperta import _kernel
 from aperta.errors import DataError
 from aperta.flows import assign, congestion_index, edge_volumes
-from aperta.network_processing import get_nested_edge_betweenness
 from aperta.routing import route_set
-from tests.test_kernel import edge_names
-from tests.test_route import INF, NAN, TIME, random_town, three_streets, toy_network
-from tests.test_route_set import by_street, town_trips, trips_of
+from tests.towns import (
+    INF,
+    NAN,
+    TIME,
+    by_street,
+    edge_names,
+    random_town,
+    three_streets,
+    town_trips,
+    toy_network,
+    trips_of,
+)
 
 
 class TownTestCase(unittest.TestCase):
@@ -108,25 +115,6 @@ class EdgeVolumeTests(TownTestCase):
                 routes.edge_counts(self.trips["weight"]),
                 check_exact=True,
             )
-
-    def test_volumes_equal_the_edge_counts_of_0_4(self):
-        # Of trips between nodes, which 0.4 takes one by one; a closed street is no edge there
-        ends = self.trips[["orig", "dest"]].map(self.nodes.get).dropna().astype(int)
-        edges = self.net.edges
-        graph = nx.from_pandas_edgelist(
-            edges[np.isfinite(edges["time"])],
-            "u",
-            "v",
-            edge_attr=True,
-            edge_key="key",
-            create_using=nx.MultiDiGraph,
-        )
-        sample = ends.groupby("orig")["dest"].apply(list).to_dict()
-        old = get_nested_edge_betweenness(graph, sample, "time")
-        volumes = edge_volumes(self.net, ends.assign(weight=1), edge_weight="time")
-        found = dict(zip(edges[["u", "v", "key"]].itertuples(index=False, name=None), volumes))
-        self.assertGreater(len(old), 500)
-        self.assertEqual({edge: n for edge, n in found.items() if n > 0}, old.to_dict())
 
     def test_volumes_do_not_depend_on_the_number_of_threads(self):
         def volumes(trips, threads):

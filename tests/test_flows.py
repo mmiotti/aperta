@@ -19,8 +19,7 @@ from aperta.costs import door_to_door
 from aperta.errors import DataError
 from aperta.flows import move_destinations, sample_destinations, sample_origins
 from aperta.routing import route
-from aperta.traffic_flows import _bin_adjusted_scores
-from tests.test_route import INF, NAN, pairs_of, random_town, three_streets
+from tests.towns import INF, NAN, pairs_of, random_town, three_streets
 
 
 def assert_same(found, expected):
@@ -181,21 +180,6 @@ class DestinationTests(ShareTestCase):
         costs = {"A": {"a": 99, "b": 1e9, "c": INF}}
         trips = self.sample(origins_of("A"), costs, bins=[0, 100, INF], n_dest=9_000)
         self.assert_shares(trips["dest"], {"a": 1 / 2, "b": 1 / 2})
-
-    def test_where_every_bin_counts_the_probabilities_are_those_of_0_4(self):
-        rng = np.random.default_rng(3)
-        cost, weight, bins = rng.uniform(0, 80, 60), rng.uniform(0, 5, 60), np.arange(0, 71, 10)
-        score = _bin_adjusted_scores(cost, weight, bins)
-        self.assertEqual(len(np.unique(np.digitize(cost, bins))), 8)  # every bin, and beyond
-        origins, costs = origins_of("A", weight=100.0), {"A": dict(enumerate(cost))}
-        args = {"dest_weight": pd.Series(weight), "bins": bins}
-        trips = self.sample(origins, costs, n_dest=50_000, **args)
-        drawn = np.bincount(trips["dest"], minlength=60)
-        possible = score > 0
-        self.assertEqual(drawn[~possible].sum(), 0)
-        expected = score[possible] / score.sum() * 50_000
-        self.assertGreater(chisquare(drawn[possible], expected).pvalue, 1e-4)
-        assert_close(trips["weight"].sum(), 100)
 
     def test_two_equal_edges_at_the_end_take_their_share_from_every_origin(self):
         # As where observed costs are capped: no bin starts at the last edge
@@ -402,21 +386,6 @@ class MoveTests(ShareTestCase):
             moved = self.move(trips, before, after, bins=bins, seed=seed)
             ends.append(trips["dest"].item() + moved["dest"].item())
         self.assert_shares(ends, {"aa": 1 / 4, "ac": 1 / 4, "bb": 1 / 4, "bc": 1 / 4})
-
-    def test_moved_trips_follow_the_probabilities_of_0_4_with_the_fewest_moves(self):
-        rng = np.random.default_rng(4)
-        times, weight, bins = rng.uniform(0, 80, (2, 60)), rng.uniform(0, 5, 60), range(0, 71, 10)
-        p, q = (_bin_adjusted_scores(one, weight, np.array(bins)) / 7 for one in times)
-        assert_close([p.sum(), q.sum()], 1)  # each of the 7 bins counts
-        before, after = ({"A": dict(enumerate(one))} for one in times)
-        args = {"dest_weight": pd.Series(weight), "bins": bins}
-        trips = self.trips(before, n=50_000, **args)
-        moved = self.move(trips, before, after, **args)
-        drawn = np.bincount(moved["dest"], minlength=60)
-        self.assertEqual(drawn[q == 0].sum(), 0)
-        self.assertGreater(chisquare(drawn[q > 0], q[q > 0] * 50_000).pvalue, 1e-4)
-        share = np.maximum(p - q, 0).sum()  # no rule that ends at q moves fewer
-        self.assert_shares(moved["dest"] != trips["dest"], {True: share, False: 1 - share})
 
     def test_what_cannot_be_moved_raises(self):
         before = {"A": {"a": 50, "b": INF}}

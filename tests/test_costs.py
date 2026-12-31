@@ -1,7 +1,7 @@
 """Tests for `aperta.costs.door_to_door`: costs between places, from a table between nodes.
 
-The hand-worked cases are on the toy network of `test_route`, whose quickest times between nodes
-are
+The hand-worked cases are on the toy network of `tests/towns.py`, whose quickest times between
+nodes are
 
     A to B 2    A to C 4    A to D 5    C to B 6    C to D 1    and 0 from a node to itself
 
@@ -13,7 +13,6 @@ import unittest
 from unittest import mock
 
 import geopandas as gpd
-import networkx as nx
 import numpy as np
 import pandas as pd
 
@@ -21,20 +20,18 @@ import aperta as ap
 from aperta import RouteFeature
 from aperta.costs import door_to_door
 from aperta.errors import DataError
-from aperta.od_pairs import TieredODNodePairs, reindex_by_geo_unit
-from aperta.overhead import add_geo_overheads
-from aperta.routing import route, tiered_path_costs
-from tests.test_od import layer
-from tests.test_route import (
+from aperta.routing import route
+from tests.towns import (
+    INF,
+    NAN,
     assert_same_table,
     by_pair,
+    layer,
     pairs_of,
-    random_town,
     three_streets,
+    town_homes,
     toy_network,
 )
-
-INF, NAN = np.inf, np.nan
 
 NODE = pd.Series({"h1": "A", "h2": "C", "h3": "A", "h4": "A", "s1": "B", "s2": "D", "s3": "D"})
 TO_LEAVE = pd.Series({"h1": 1.0, "h2": 2.0, "h3": 3.0, "h4": 4.0})
@@ -436,28 +433,14 @@ class TownTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        rng = np.random.default_rng(5)
-        cls.net = random_town(rng)
-        nodes = cls.net.nodes
-        at = nodes[nodes["eligible"]].sample(400, replace=True, random_state=5)
-        cls.xy = np.column_stack([at.geometry.x, at.geometry.y]) + rng.uniform(-40, 40, (400, 2))
-        cls.homes = gpd.GeoDataFrame(
-            {
-                "node_id": np.where(np.arange(400) % 20 > 0, at.index, NAN),
-                "to_leave": rng.uniform(-30, 300, 400),  # a fitted overhead can be negative
-                "to_arrive": rng.uniform(-30, 300, 400),
-            },
-            geometry=gpd.points_from_xy(*cls.xy.T),
-            index=np.arange(5000, 5400),
-            crs="EPSG:2056",
-        )
+        cls.net, cls.homes = town_homes(5)
         cls.pairs = ap.od.flat(cls.homes, cls.homes, 400)
         cls.nodes = route(cls.net, cls.pairs, edge_weight="time", snap=cls.homes)
 
-    def door_to_door(self, nodes=None, pairs=None):
+    def door_to_door(self, nodes, pairs):
         return door_to_door(
-            nodes or self.nodes,
-            pairs or self.pairs,
+            nodes,
+            pairs,
             "time_net",
             access=self.homes,
             orig_overhead=self.homes["to_leave"],
@@ -465,47 +448,11 @@ class TownTests(unittest.TestCase):
         )
 
     def test_the_rows_are_the_homes_nearer_than_the_radius(self):
-        near = ((self.xy[:, None] - self.xy) ** 2).sum(axis=2) < 400**2
-        table = self.door_to_door()
+        xy = np.column_stack([self.homes.geometry.x, self.homes.geometry.y])
+        near = ((xy[:, None] - xy) ** 2).sum(axis=2) < 400**2
+        table = self.door_to_door(self.nodes, self.pairs)
         self.assertEqual(np.diff(table.offsets).tolist(), near.sum(axis=1).tolist())
         self.assertEqual(table.dest_pos.tolist(), np.nonzero(near)[1].tolist())
-
-    def test_equal_to_the_functions_of_0_4(self):
-        graph = nx.from_pandas_edgelist(
-            self.net.edges, "u", "v", edge_attr=True, edge_key="key", create_using=nx.MultiDiGraph
-        )
-        dests = np.split(self.nodes.dest_ids[self.nodes.dest_pos], self.nodes.offsets[1:-1])
-        node_pairs = TieredODNodePairs(cells_to_cells=dict(zip(self.nodes.orig_ids, dests)))
-        old_pairs, old_costs = reindex_by_geo_unit(
-            node_pairs,
-            tiered_path_costs(graph, node_pairs, "time"),
-            self.homes,
-            cell_node_column="node_id",
-        )
-        old = add_geo_overheads(
-            old_costs,
-            old_pairs,
-            origin_cell=self.homes["to_leave"],
-            dest_cell=self.homes["to_arrive"],
-        ).cells_to_cells
-        expected = {
-            (orig, dest): cost
-            for orig, dests in old_pairs.cells_to_cells.items()
-            for dest, cost in zip(dests, old[orig])
-        }
-        found = by_pair(self.door_to_door(), "time_gross")
-        # 0.4 leaves out the homes without a node. It also lists each home at a node that a pair
-        # needs, which `door_to_door` does not
-        without = set(self.homes.index[self.homes["node_id"].isna()])
-        missing = {pair for pair, cost in found.items() if np.isnan(cost)}
-        self.assertEqual(missing, {pair for pair in found if without & set(pair)})
-        both = [pair for pair in found if pair not in missing]
-        self.assertGreater(len(both), 5000)
-        self.assertGreater(len(expected), len(both))
-        costs = np.array([found[pair] for pair in both])
-        self.assertTrue(np.isinf(costs).any() and np.isfinite(costs).any())
-        # Costs up to about 1,000, of which some are near 0: 0.4 adds them up as float32
-        np.testing.assert_allclose(costs, [expected[pair] for pair in both], rtol=0, atol=1e-3)
 
     def test_all_reached_gives_the_rows_of_all_pairs_that_are_reached(self):
         # The same homes with every pair listed, less those beyond the cutoff

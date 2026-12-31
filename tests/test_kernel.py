@@ -1,6 +1,6 @@
 """Tests for `aperta._kernel`: the routing kernel under every routing function.
 
-The hand-worked cases use this toy network (one-way edges, with their times):
+The hand-worked cases use the toy network of `tests/towns.py` (one-way edges, with their times):
 
     E --1--> A --2--> B --2--> C --1--> D
              A -------5------> C              the direct way is slower than the one over B
@@ -21,26 +21,11 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
-from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
 
 import aperta as ap
 from aperta import _kernel
 from aperta.errors import DataError
-
-TIME = {"EA": 1.0, "AB": 2.0, "BC": 2.0, "AC": 5.0, "CD": 1.0, "DA": 3.0}
-
-
-def toy_network():
-    u, v = zip(*TIME)
-    return ap.Network.from_arrays(
-        list("ABCDE"),
-        x=range(5),
-        y=[0] * 5,
-        u=u,
-        v=v,
-        edge_columns={"time": list(TIME.values())},
-    )
+from tests.towns import edge_names, scipy_costs, toy_network
 
 
 def as_lists(net, pairs):
@@ -48,11 +33,6 @@ def as_lists(net, pairs):
     targets = [target for group in pairs.values() for target in group]
     offsets = np.cumsum([0] + [len(group) for group in pairs.values()])
     return net.node_pos(list(pairs)), net.node_pos(targets), offsets
-
-
-def edge_names(net):
-    """The edges of the toy network by their two ends, such as "AB"."""
-    return net.edges["u"] + net.edges["v"]
 
 
 def tails_and_heads(net):
@@ -118,17 +98,6 @@ def random_case(layout, times, n):
     origins = rng.integers(0, len(net.nodes), SIZES[n])
     origins[-1] = origins[0]
     return net, origins, rng
-
-
-def scipy_costs(net, origins):
-    """Cost from each origin to every node by SciPy. It adds up the weights of parallel edges,
-    so it gets the fastest of them only."""
-    edges = net.edges
-    edges = edges[np.isfinite(edges["time"])].groupby(["u", "v"], as_index=False)["time"].min()
-    ends = net.node_pos(edges["u"]), net.node_pos(edges["v"])
-    n = len(net.nodes)
-    matrix = csr_matrix((edges["time"], ends), shape=(n, n))
-    return dijkstra(matrix, indices=origins)
 
 
 def routes_by_the_rule(net, origins, targets, offsets):
@@ -215,18 +184,14 @@ class ScipyParityTests(unittest.TestCase):
 
 
 class FeatureTests(unittest.TestCase):
-    """Features along the toy routes, worked out by hand. The route A -> B -> C -> D has the
-    lengths 20, 30, 40 and the stress values 1, 4, 2, and it passes the signals 2 and 4."""
-
-    LENGTH = {"EA": 10.0, "AB": 20.0, "BC": 30.0, "AC": 1.0, "CD": 40.0, "DA": 0.0}
-    STRESS = {"EA": 9.0, "AB": 1.0, "BC": 4.0, "AC": 7.0, "CD": 2.0, "DA": 5.0}
-    SIGNAL = {"A": 1.0, "B": 2.0, "C": 4.0, "D": 8.0, "E": 16.0}
+    """Features along the toy routes, worked out by hand. The route E -> A -> B -> C -> D has the
+    lengths 10, 20, 30, 40 and the stress values 9, 1, 4, 2, and it passes the signals 1, 2 and 4
+    of A, B and C. D -> A has a length of 0."""
 
     def feature(self, name, agg, pairs, **kwargs):
         net = toy_network()
-        edges = edge_names(net)
-        length, stress = edges.map(self.LENGTH).to_numpy(), edges.map(self.STRESS).to_numpy()
-        signal = net.nodes.index.map(self.SIGNAL).to_numpy()
+        length, stress = net.edges["length"].to_numpy(), net.edges["stress"].to_numpy()
+        signal = net.nodes["signal"].to_numpy()
         feature = {
             "length": _kernel.Feature(length, agg),
             "stress": _kernel.Feature(stress, agg, weight=length),
@@ -288,9 +253,10 @@ class FeatureTests(unittest.TestCase):
     def test_a_series_on_the_index_of_its_table_is_read_by_position(self):
         # A-D: 20 + 30 + 40 over the signals of B and C; E-B: 10 + 20 over the signal of A
         net = toy_network()
-        length = edge_names(net).map(self.LENGTH)
-        signal = pd.Series(self.SIGNAL)[net.nodes.index]
-        features = [_kernel.Feature(length), _kernel.Feature(signal, on="node")]
+        features = [
+            _kernel.Feature(net.edges["length"]),
+            _kernel.Feature(net.nodes["signal"], on="node"),
+        ]
         lists = as_lists(net, {"A": ["D"], "E": ["B"]})
         found = _kernel.search(net, "time", *lists, features=features)
         self.assert_values(found.features, [[90, 30], [6, 1]])

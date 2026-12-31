@@ -1,6 +1,6 @@
 """Tests for `aperta.routing.route`: the net table of costs and route features between nodes.
 
-The hand-worked cases use this toy network (one-way edges, with their times):
+The hand-worked cases use the toy network of `tests/towns.py` (one-way edges, with their times):
 
     E --1--> A --2--> B --2--> C --1--> D
              A -------5------> C              the direct way is slower than the one over B
@@ -18,80 +18,26 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import geopandas as gpd
-import networkx as nx
 import numpy as np
 import pandas as pd
 
 import aperta as ap
 from aperta import RouteFeature, _kernel
 from aperta.errors import DataError
-from aperta.od_pairs import get_pairs
-from aperta.routing import (
-    NodeAggregation,
-    PathAggregation,
-    route,
-    shortest_path_metrics_one_to_one,
-    tiered_path_aggregate,
-    tiered_path_costs,
+from aperta.routing import route
+from tests.towns import (
+    INF,
+    NAN,
+    TIME,
+    assert_same_table,
+    by_pair,
+    layer,
+    pairs_of,
+    random_town,
+    scipy_costs,
+    three_streets,
+    toy_network,
 )
-from tests.test_kernel import scipy_costs
-from tests.test_od import layer
-
-INF, NAN = np.inf, np.nan
-TIME = {"EA": 1.0, "AB": 2.0, "BC": 2.0, "AC": 5.0, "CD": 1.0, "DA": 3.0}
-
-
-def toy_network(time=TIME, turned_around=False):
-    u, v = zip(*TIME)
-    if turned_around:
-        u, v = v, u
-    return ap.Network.from_arrays(
-        list("ABCDE"),
-        x=range(5),
-        y=[0] * 5,
-        u=u,
-        v=v,
-        node_columns={"signal": [1.0, 2.0, 4.0, 8.0, 16.0]},
-        edge_columns={
-            "time": [time[edge] for edge in TIME],
-            "length": [10.0, 20.0, 30.0, 1.0, 40.0, 0.0],
-            "stress": [9.0, 1.0, 4.0, 7.0, 2.0, 5.0],
-            "surface": ["paved", "gravel", "paved", "paved", "paved", "gravel"],
-        },
-    )
-
-
-def three_streets(open_edges):
-    """A, B and C along two-way streets, A <--> B <--> C, and the time of each edge: `inf` for
-    those that `open_edges` (`{"AB": 1, ...}`) leaves out."""
-    net = ap.Network.from_arrays(list("ABC"), range(3), [0] * 3, u=list("ABBC"), v=list("BACB"))
-    edges = net.edges
-    return net, (edges["u"] + edges["v"]).map(open_edges).fillna(INF)
-
-
-def pairs_of(lists):
-    """`{origin: [destination, ...]}` as a table of pairs. The destination layer is in the
-    order in which the destinations first appear."""
-    dest_ids = pd.Index([dest for dests in lists.values() for dest in dests]).unique()
-    dest_pos = [dest_ids.get_loc(dest) for dests in lists.values() for dest in dests]
-    offsets = np.cumsum([0] + [len(dests) for dests in lists.values()])
-    return ap.ODTable.from_arrays(list(lists), dest_ids, offsets, dest_pos)
-
-
-def by_pair(table, column="time_net"):
-    """`{(origin, destination): value}`; a pair that is there twice fails the test."""
-    origins = table.orig_ids.repeat(np.diff(table.offsets))
-    keys = list(zip(origins, table.dest_ids[table.dest_pos]))
-    if len(set(keys)) < len(keys):
-        raise AssertionError(f"The table repeats a pair: {keys}")
-    return dict(zip(keys, table[column].tolist()))
-
-
-def assert_same_table(table, expected):
-    """The same layers, pairs and columns, in the same order."""
-    for name in ("orig_ids", "dest_ids", "offsets", "dest_pos"):
-        np.testing.assert_array_equal(getattr(table, name), getattr(expected, name))
-    np.testing.assert_equal(table._columns, expected._columns)
 
 
 class CostTests(unittest.TestCase):
@@ -465,124 +411,6 @@ class FeatureTests(unittest.TestCase):
         for wrong in ({"agg": "median"}, {"on": "edges"}):
             with self.subTest(wrong), self.assertRaisesRegex(DataError, "|".join(wrong.values())):
                 RouteFeature("length", **wrong)
-
-
-def random_town(rng, side=18):
-    """A grid of streets 100 m apart, a fifth of them one-way or missing, a tenth of the edges
-    with a parallel edge, and a twentieth closed. Every edge has a time of its own, so no two
-    ways take equally long."""
-    grid = np.arange(side**2).reshape(side, side)
-    u = np.concatenate([grid[:, :-1].ravel(), grid[:-1].ravel()])
-    v = np.concatenate([grid[:, 1:].ravel(), grid[1:].ravel()])
-    u, v = np.append(u, v), np.append(v, u)
-    drawn = np.append(np.flatnonzero(rng.random(len(u)) < 0.8), rng.integers(0, len(u), 100))
-    x, y = np.divmod(np.arange(side**2), side)
-    return ap.Network.from_arrays(
-        np.arange(side**2),
-        x * 100,
-        y * 100,
-        u[drawn],
-        v[drawn],
-        crs="EPSG:2056",
-        node_columns={"signal": rng.integers(0, 3, side**2)},
-        edge_columns={
-            "time": np.where(rng.random(len(drawn)) < 0.05, INF, rng.uniform(5, 50, len(drawn))),
-            "length": rng.uniform(80, 200, len(drawn)),
-            "stress": rng.random(len(drawn)),
-            "one": np.ones(len(drawn)),
-        },
-    )
-
-
-class ParityTests(unittest.TestCase):
-    """`od.flat` and `route` against the routing functions of 0.4, which work on networkx graphs:
-    200 cells, each at a node of its own, and the cells within 500 m of each."""
-
-    @classmethod
-    def setUpClass(cls):
-        rng = np.random.default_rng(3)
-        cls.net = random_town(rng)
-        nodes = cls.net.nodes
-        some = nodes[nodes["eligible"]].sample(200, random_state=3)
-        points = some.geometry.translate(*rng.uniform(-40, 40, 2)).set_axis(range(1000, 1200))
-        cls.cells = gpd.GeoDataFrame({"node_id": some.index}, geometry=points, index=points.index)
-        cls.graph = nx.from_pandas_edgelist(
-            cls.net.edges, "u", "v", edge_attr=True, edge_key="key", create_using=nx.MultiDiGraph
-        )
-        nx.set_node_attributes(cls.graph, nodes["signal"].to_dict(), "signal")
-        cls.old_pairs = get_pairs(cls.cells, r_cells=500)
-        cls.pairs = ap.od.flat(cls.cells, cls.cells, 500)
-
-    def assert_same(self, table, column, old):
-        """Compares a column with a table of 0.4 that belongs to `old_pairs`."""
-        dests = self.old_pairs.cells_to_cells
-        index = [(orig, dest) for orig in dests for dest in dests[orig]]
-        expected = dict(zip(index, np.concatenate(list(old.cells_to_cells.values()))))
-        found = by_pair(table, column)
-        self.assertGreater(len(expected), 5000)
-        self.assertEqual(set(found), set(expected))
-        np.testing.assert_allclose(
-            [found[pair] for pair in expected], list(expected.values()), rtol=1e-6
-        )
-
-    def test_costs(self):
-        for cutoff in (None, 100):
-            table = route(self.net, self.pairs, edge_weight="time", snap=self.cells, cutoff=cutoff)
-            old = tiered_path_costs(self.graph, self.old_pairs, "time", cutoff=cutoff)
-            self.assert_same(table, "time_net", old)
-            is_reached = np.isfinite(table["time_net"])
-            self.assertTrue(is_reached.any() and not is_reached.all())
-
-    def test_features(self):
-        aggs = ("sum", "mean", "min", "max")
-        table = route(
-            self.net,
-            self.pairs,
-            edge_weight="time",
-            snap=self.cells,
-            features=[
-                # 0.4 does not weight the mean along edges
-                *(RouteFeature("stress", agg, weight="one", name=f"edge_{agg}") for agg in aggs),
-                *(RouteFeature("signal", agg, on="node", name=f"node_{agg}") for agg in aggs),
-            ],
-        )
-        _, old = tiered_path_aggregate(
-            self.graph,
-            self.old_pairs,
-            "time",
-            edge_aggregations=[PathAggregation(f"edge_{agg}", "stress", agg) for agg in aggs],
-            node_aggregations=[
-                NodeAggregation(f"node_{agg}", "signal", agg, include_endpoints=False)
-                for agg in aggs
-            ],
-        )
-        for name in old:
-            with self.subTest(name):
-                self.assert_same(table, name, old[name])
-
-    def test_means_weighted_by_length_and_by_time(self):
-        table = route(
-            self.net,
-            self.pairs,
-            edge_weight="time",
-            snap=self.cells,
-            features=[
-                RouteFeature("length"),
-                RouteFeature("stress", "mean"),
-                RouteFeature("stress", "mean", weight="time", name="by_time"),
-            ],
-        )
-        costs = by_pair(table)
-        # Of a node to itself, 0.4 gives a mean of 0
-        pairs = [p for p, cost in costs.items() if p[0] != p[1] and np.isfinite(cost)][::40]
-        self.assertGreater(len(pairs), 100)
-        for column, agg in [("stress_mean", "length_weighted"), ("by_time", "duration_weighted")]:
-            old = shortest_path_metrics_one_to_one(
-                self.graph, range(len(pairs)), *zip(*pairs), "time", edge_features={"stress": agg}
-            )
-            for name, expected in [("length", old["distance"]), (column, old["stress"])]:
-                found = by_pair(table, name)
-                np.testing.assert_allclose([found[p] for p in pairs], expected, rtol=1e-6)
 
 
 def star(n, from_center=1.0, to_center=1.0):

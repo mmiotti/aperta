@@ -1,0 +1,246 @@
+"""The functions of 0.5 against those of 0.4 that they replace, side by side on random towns.
+
+The only tests of the 0.5 code that import 0.4 functions, so that both can be deleted together.
+"""
+
+import unittest
+
+import geopandas as gpd
+import networkx as nx
+import numpy as np
+import pandas as pd
+from scipy.stats import chisquare
+
+import aperta as ap
+from aperta import RouteFeature
+from aperta.costs import door_to_door
+from aperta.flows import edge_volumes, move_destinations, sample_destinations
+from aperta.network_processing import get_nested_edge_betweenness
+from aperta.od_pairs import TieredODNodePairs, get_pairs, reindex_by_geo_unit
+from aperta.overhead import add_geo_overheads
+from aperta.routing import (
+    NodeAggregation,
+    PathAggregation,
+    route,
+    shortest_path_metrics_one_to_one,
+    tiered_path_aggregate,
+    tiered_path_costs,
+)
+from aperta.traffic_flows import _bin_adjusted_scores
+from tests.towns import by_pair, random_town, town_homes, town_trips
+
+
+def graph_of(edges):
+    """The table of a network's edges as a networkx graph, on which 0.4 works."""
+    return nx.from_pandas_edgelist(
+        edges, "u", "v", edge_attr=True, edge_key="key", create_using=nx.MultiDiGraph
+    )
+
+
+def old_by_pair(pairs, values):
+    """What `by_pair` gives, of a table of 0.4 and the pairs it belongs to."""
+    return {
+        (orig, dest): value
+        for orig, dests in pairs.cells_to_cells.items()
+        for dest, value in zip(dests, values.cells_to_cells[orig])
+    }
+
+
+class RouteTests(unittest.TestCase):
+    """`od.flat` and `route` against the pairs and the routing functions of 0.4: 200 cells, each at
+    a node of its own, and the cells within 500 m of each."""
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.default_rng(3)
+        net = random_town(rng)
+        cls.net = net.with_edge_columns(one=np.ones(len(net.edges)))
+        nodes = net.nodes
+        some = nodes[nodes["eligible"]].sample(200, random_state=3)
+        points = some.geometry.translate(*rng.uniform(-40, 40, 2)).set_axis(range(1000, 1200))
+        cls.cells = gpd.GeoDataFrame({"node_id": some.index}, geometry=points, index=points.index)
+        cls.graph = graph_of(cls.net.edges)
+        nx.set_node_attributes(cls.graph, nodes["signal"].to_dict(), "signal")
+        cls.old_pairs = get_pairs(cls.cells, r_cells=500)
+        cls.pairs = ap.od.flat(cls.cells, cls.cells, 500)
+
+    def assert_same(self, table, column, old):
+        """Compares a column with a table of 0.4 that belongs to `old_pairs`."""
+        found, expected = by_pair(table, column), old_by_pair(self.old_pairs, old)
+        self.assertGreater(len(expected), 5000)
+        self.assertEqual(set(found), set(expected))
+        np.testing.assert_allclose(
+            [found[pair] for pair in expected], list(expected.values()), rtol=1e-6
+        )
+
+    def test_costs(self):
+        for cutoff in (None, 100):
+            table = route(self.net, self.pairs, edge_weight="time", snap=self.cells, cutoff=cutoff)
+            old = tiered_path_costs(self.graph, self.old_pairs, "time", cutoff=cutoff)
+            self.assert_same(table, "time_net", old)
+            is_reached = np.isfinite(table["time_net"])
+            self.assertTrue(is_reached.any() and not is_reached.all())
+
+    def test_features(self):
+        aggs = ("sum", "mean", "min", "max")
+        table = route(
+            self.net,
+            self.pairs,
+            edge_weight="time",
+            snap=self.cells,
+            features=[
+                # 0.4 does not weight the mean along edges
+                *(RouteFeature("stress", agg, weight="one", name=f"edge_{agg}") for agg in aggs),
+                *(RouteFeature("signal", agg, on="node", name=f"node_{agg}") for agg in aggs),
+            ],
+        )
+        _, old = tiered_path_aggregate(
+            self.graph,
+            self.old_pairs,
+            "time",
+            edge_aggregations=[PathAggregation(f"edge_{agg}", "stress", agg) for agg in aggs],
+            node_aggregations=[
+                NodeAggregation(f"node_{agg}", "signal", agg, include_endpoints=False)
+                for agg in aggs
+            ],
+        )
+        for name in old:
+            with self.subTest(name):
+                self.assert_same(table, name, old[name])
+
+    def test_means_weighted_by_length_and_by_time(self):
+        table = route(
+            self.net,
+            self.pairs,
+            edge_weight="time",
+            snap=self.cells,
+            features=[
+                RouteFeature("length"),
+                RouteFeature("stress", "mean"),
+                RouteFeature("stress", "mean", weight="time", name="by_time"),
+            ],
+        )
+        costs = by_pair(table)
+        # Of a node to itself, 0.4 gives a mean of 0
+        pairs = [p for p, cost in costs.items() if p[0] != p[1] and np.isfinite(cost)][::40]
+        self.assertGreater(len(pairs), 100)
+        for column, agg in [("stress_mean", "length_weighted"), ("by_time", "duration_weighted")]:
+            old = shortest_path_metrics_one_to_one(
+                self.graph, range(len(pairs)), *zip(*pairs), "time", edge_features={"stress": agg}
+            )
+            for name, expected in [("length", old["distance"]), (column, old["stress"])]:
+                found = by_pair(table, name)
+                np.testing.assert_allclose([found[p] for p in pairs], expected, rtol=1e-6)
+
+
+class DoorToDoorTests(unittest.TestCase):
+    """`door_to_door` against the reindexing and the overheads of 0.4: 400 homes, several of them
+    at one node and some without one, and the homes within 400 m of each."""
+
+    def test_equal_to_the_functions_of_0_4(self):
+        net, homes = town_homes(5)
+        pairs = ap.od.flat(homes, homes, 400)
+        nodes = route(net, pairs, edge_weight="time", snap=homes)
+        dests = np.split(nodes.dest_ids[nodes.dest_pos], nodes.offsets[1:-1])
+        node_pairs = TieredODNodePairs(cells_to_cells=dict(zip(nodes.orig_ids, dests)))
+        old_pairs, old_costs = reindex_by_geo_unit(
+            node_pairs,
+            tiered_path_costs(graph_of(net.edges), node_pairs, "time"),
+            homes,
+            cell_node_column="node_id",
+        )
+        old = add_geo_overheads(
+            old_costs, old_pairs, origin_cell=homes["to_leave"], dest_cell=homes["to_arrive"]
+        )
+        table = door_to_door(
+            nodes,
+            pairs,
+            "time_net",
+            access=homes,
+            orig_overhead=homes["to_leave"],
+            dest_overhead=homes["to_arrive"],
+        )
+        found, expected = by_pair(table, "time_gross"), old_by_pair(old_pairs, old)
+        # 0.4 leaves out the homes without a node. It also lists each home at a node that a pair
+        # needs, which `door_to_door` does not
+        without = set(homes.index[homes["node_id"].isna()])
+        missing = {pair for pair, cost in found.items() if np.isnan(cost)}
+        self.assertEqual(missing, {pair for pair in found if without & set(pair)})
+        both = [pair for pair in found if pair not in missing]
+        self.assertGreater(len(both), 5000)
+        self.assertGreater(len(expected), len(both))
+        costs = np.array([found[pair] for pair in both])
+        self.assertTrue(np.isinf(costs).any() and np.isfinite(costs).any())
+        # Costs up to about 1,000, of which some are near 0: 0.4 adds them up as float32
+        np.testing.assert_allclose(costs, [expected[pair] for pair in both], rtol=0, atol=1e-3)
+
+
+class FlowTests(unittest.TestCase):
+    """The destinations of 50,000 trips from A to 60 places, against the probabilities that 0.4
+    gives them. What is drawn may differ from these by chance: see `test_flows`."""
+
+    N = 50_000
+
+    @staticmethod
+    def from_a(costs):
+        """The costs from A to the 60 places as a table."""
+        return ap.ODTable.from_arrays(["A"], range(60), [0, 60], range(60), {"time": costs})
+
+    def sample(self, table, weight, **demand):
+        """The trips from A, which weigh `weight` together."""
+        origins = pd.DataFrame({"orig": ["A"], "weight": weight})
+        return sample_destinations(table, "time", origins=origins, n_dest=self.N, **demand)
+
+    def test_where_every_bin_counts_the_probabilities_are_those_of_0_4(self):
+        rng = np.random.default_rng(3)
+        cost, weight, bins = rng.uniform(0, 80, 60), rng.uniform(0, 5, 60), np.arange(0, 71, 10)
+        score = _bin_adjusted_scores(cost, weight, bins)
+        self.assertEqual(len(np.unique(np.digitize(cost, bins))), 8)  # every bin, and beyond
+        demand = {"dest_weight": pd.Series(weight), "bins": bins, "seed": 1}
+        trips = self.sample(self.from_a(cost), 100.0, **demand)
+        drawn = np.bincount(trips["dest"], minlength=60)
+        possible = score > 0
+        self.assertEqual(drawn[~possible].sum(), 0)
+        expected = score[possible] / score.sum() * self.N
+        self.assertGreater(chisquare(drawn[possible], expected).pvalue, 1e-4)
+        np.testing.assert_allclose(trips["weight"].sum(), 100, rtol=1e-9)
+
+    def test_moved_trips_follow_the_probabilities_of_0_4_with_the_fewest_moves(self):
+        rng = np.random.default_rng(4)
+        times, weight, bins = rng.uniform(0, 80, (2, 60)), rng.uniform(0, 5, 60), range(0, 71, 10)
+        p, q = (_bin_adjusted_scores(one, weight, np.array(bins)) / 7 for one in times)
+        np.testing.assert_allclose([p.sum(), q.sum()], 1, rtol=1e-9)  # each of the 7 bins counts
+        before, after = (self.from_a(one) for one in times)
+        demand = {"dest_weight": pd.Series(weight), "bins": bins, "seed": 1}
+        trips = self.sample(before, float(self.N), **demand)
+        moved = move_destinations(trips, before, after, "time", **demand)
+        drawn = np.bincount(moved["dest"], minlength=60)
+        self.assertEqual(drawn[q == 0].sum(), 0)
+        self.assertGreater(chisquare(drawn[q > 0], q[q > 0] * self.N).pvalue, 1e-4)
+        share = np.maximum(p - q, 0).sum()  # no rule that ends at q moves fewer
+        error = np.sqrt(share * (1 - share) / self.N)
+        self.assertAlmostEqual((moved["dest"] != trips["dest"]).mean(), share, delta=4 * error)
+
+
+class EdgeVolumeTests(unittest.TestCase):
+    """`edge_volumes` against the edge counts of 0.4: 2,000 trips between 120 places, several of
+    them at one node and some without one."""
+
+    def test_volumes_equal_the_edge_counts_of_0_4(self):
+        # Of trips between nodes, which 0.4 takes one by one; a closed street is no edge there
+        rng = np.random.default_rng(9)
+        net = random_town(rng)
+        nodes, trips = town_trips(net, 120, rng)
+        ends = trips[["orig", "dest"]].map(nodes.get).dropna().astype(int)
+        edges = net.edges
+        sample = ends.groupby("orig")["dest"].apply(list).to_dict()
+        graph = graph_of(edges[np.isfinite(edges["time"])])
+        old = get_nested_edge_betweenness(graph, sample, "time")
+        volumes = edge_volumes(net, ends.assign(weight=1), edge_weight="time")
+        found = dict(zip(edges[["u", "v", "key"]].itertuples(index=False, name=None), volumes))
+        self.assertGreater(len(old), 500)
+        self.assertEqual({edge: n for edge, n in found.items() if n > 0}, old.to_dict())
+
+
+if __name__ == "__main__":
+    unittest.main()

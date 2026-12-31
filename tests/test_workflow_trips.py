@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 import aperta as ap
-from tests.test_route import by_pair, random_town
+from tests.towns import by_pair, random_town
 
 
 class TripWorkflowTests(unittest.TestCase):
