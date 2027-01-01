@@ -13,6 +13,7 @@ from scipy.stats import chisquare
 
 import aperta as ap
 from aperta import RouteFeature
+from aperta.calibration import apply_edge_durations
 from aperta.costs import door_to_door
 from aperta.flows import edge_volumes, move_destinations, sample_destinations
 from aperta.network_processing import aggregate_nodes_to_edges, get_nested_edge_betweenness
@@ -28,7 +29,7 @@ from aperta.routing import (
     tiered_path_costs,
 )
 from aperta.traffic_flows import _bin_adjusted_scores
-from tests.towns import by_pair, edge_ids, layer, random_town, town_homes, town_trips
+from tests.towns import NAN, by_pair, edge_ids, layer, random_town, town_homes, town_trips
 
 
 def old_by_pair(pairs, values):
@@ -194,6 +195,45 @@ class NodesToEdgesTests(unittest.TestCase):
                 found = ap.prep.nodes_to_edges(net, ["a", "b"], how=how)
                 self.assertEqual(list(found), list(old))
                 np.testing.assert_allclose(found, old, rtol=1e-12)
+
+
+class EdgeTimeTests(unittest.TestCase):
+    """`FitResult.apply` against `apply_edge_durations`, on a town with streets at every speed."""
+
+    def test_times_equal_those_of_0_4(self):
+        rng = np.random.default_rng(10)
+        net = random_town(rng)
+        net = net.with_edge_columns(lights=rng.integers(0, 3, len(net.edges)))
+        multipliers, additives = {"stress": 0.4}, {"lights": 5.0, "length": -0.03}
+        rows = [
+            ("time", "baseline", 1.1),
+            *((term, "multiplier", coef) for term, coef in multipliers.items()),
+            *((term, "additive", coef) for term, coef in additives.items()),
+            ("min_speed_kph", "setting", 12.0),
+            ("max_speed_kph", "setting", 50.0),
+        ]
+        table = pd.DataFrame(rows, columns=["term", "kind", "coef"])
+        fit = ap.FitResult.from_coefficients(table.assign(model="edge_weights", profile="", p=NAN))
+        graph = net.to_networkx()
+        apply_edge_durations(
+            graph,
+            multiplier_features=multipliers,
+            additive_route_features=additives,
+            alpha=1.1,
+            baseline_duration_attr="time",
+            min_speed_kph=12.0,
+            max_speed_kph=50.0,
+        )
+        old = np.array([graph.edges[edge]["duration"] for edge in edge_ids(net)])
+        found = fit.apply(net).to_numpy()
+        # A closed street stays closed; 0.4 opens it, at the lowest speed
+        closed = np.isinf(net.edges["time"])
+        np.testing.assert_array_equal(np.isinf(found), closed)
+        np.testing.assert_allclose(found[~closed], old[~closed], rtol=1e-12)
+        speed = (net.edges["length"] / old * 3.6)[~closed]
+        for limit in (12, 50):
+            limited = np.isclose(speed, limit, rtol=1e-12, atol=0)
+            self.assertTrue(20 < limited.sum() < len(speed) / 2)
 
 
 class DoorToDoorTests(unittest.TestCase):

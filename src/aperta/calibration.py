@@ -1,4 +1,10 @@
-"""Iterative calibration of per-edge weights against observed trip-time data.
+"""
+Calibration: models fitted to observations, such as travel times to those of observed trips.
+
+A `FitResult` holds a fitted model as the table of its coefficients. It can be written to a file,
+read back and applied to any `Network` that has the columns of the model.
+
+The other functions work on a `networkx.Graph`.
 
 `calibrate_edge_weights` fits a linear model relating observed point-to-point
 trip times to features collected along the routed shortest path plus features
@@ -46,10 +52,182 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 
-from aperta import data_processing, geo_mapping, geo_processing, network_snap, routing
+from aperta import data_processing, geo_mapping, network_snap, routing
+from aperta._checks import _as_numbers, _check_columns
+from aperta.errors import DataError
+from aperta.network import Network
 
 # Used to convert km/h → m/s.
 _KMH_TO_MS = 1.0 / 3.6
+
+# ---------------------------------------------------------------------------
+# Fitted models, on a `Network`
+# ---------------------------------------------------------------------------
+
+# The columns of a coefficient table, and the kinds of its rows for the times of edges
+_COLUMNS = ["model", "profile", "term", "kind", "coef", "p"]
+_EDGE_KINDS = ["baseline", "multiplier", "additive", "endpoint", "setting"]
+
+
+class FitResult:
+    """A fitted model, as the table of its coefficients.
+
+    The table has one row per coefficient, with the columns `model` (which fit it is from),
+    `profile`, `term`, `kind`, `coef` and `p` (the p-value, missing where there is none). Several
+    models can be in one file. `FitResult.from_coefficients` builds one from its rows, and checks
+    them.
+
+    The model `edge_weights` gives the time on an edge. Its kinds of rows are:
+
+    - `baseline` (one row): `term` is the edge column with the time before calibration, in
+      seconds, and `coef` the factor on it.
+    - `multiplier`: `term` is an edge column; `coef` times its value is added to that factor.
+    - `additive`: `term` is an edge column; `coef` is in seconds per unit of it.
+    - `endpoint`: seconds per meter between an end of a trip and its node. Not part of an edge.
+    - `setting`: `min_speed_kph` and `max_speed_kph`, the limits of the speed on an edge.
+
+    Example:
+        Two calibrated profiles in one file, and one of them applied to another network::
+
+            pd.concat([
+                fit_night.coefficients.assign(profile="car_night"),
+                fit_peak.coefficients.assign(profile="car_peak"),
+            ]).to_csv("car.csv", index=False)
+
+            table = pd.read_csv("car.csv")
+            fit = ap.FitResult.from_coefficients(table[table["profile"] == "car_peak"])
+            net = net.with_edge_columns(t_peak=fit.apply(net))
+    """
+
+    def __init__(self, coefficients: pd.DataFrame):
+        """Internal: takes over a table in the form in which `from_coefficients` leaves it."""
+        self._coefficients = coefficients
+
+    @classmethod
+    def from_coefficients(cls, table: pd.DataFrame) -> "FitResult":
+        """A model from the table of its coefficients, such as one read from a file.
+
+        Args:
+            table: The rows of one model and one profile, with the columns above. The profile can
+                be empty. Other columns and the index are left out.
+
+        Raises:
+            DataError: If a column is missing, if the rows are not those of one model and one
+                profile, if a kind has a term twice, or if a coefficient is missing or infinite.
+        """
+        _check_columns(table, "table", _COLUMNS)
+        table = table[_COLUMNS].reset_index(drop=True)
+        models = table[["model", "profile"]].drop_duplicates()
+        if len(models) != 1:
+            raise DataError(
+                "`table` must have the rows of one model and one profile. These are of "
+                f"{len(models)} models: {list(models.itertuples(index=False, name=None))}."
+            )
+        repeated = table.duplicated(["kind", "term"])
+        if repeated.any():
+            raise DataError(
+                f"`table` has terms more than once, e.g. {list(table['term'][repeated][:3])}."
+            )
+        coef = _as_numbers(table["coef"], "coef")
+        invalid = ~np.isfinite(coef)
+        if invalid.any():
+            raise DataError(
+                f"`coef` is missing or infinite for {list(table['term'][invalid][:3])}."
+            )
+        return cls(table.assign(coef=coef))
+
+    @property
+    def coefficients(self) -> pd.DataFrame:
+        """The table of the coefficients: a copy, so that changing it does not change the model."""
+        return self._coefficients.copy()
+
+    def apply(self, net: Network) -> pd.Series:
+        """The time on each edge of a network, which need not be the one of the fit.
+
+        With the `coef` of the row of each term::
+
+            time = baseline * (coef + sum of coef * multiplier) + sum of coef * additive
+
+        It is then limited to what the edge takes at the highest and at the lowest speed. An edge
+        whose baseline is `inf` is closed and stays so.
+
+        Args:
+            net: The network. It needs the edge columns that the model names, and `length` in
+                meters.
+
+        Returns:
+            Seconds per edge, in the order of `net.edges`, to add with `with_edge_columns`.
+
+        Raises:
+            DataError: If the rows are not those of one complete model of edge times, if the
+                network lacks a column of it, or if such a column holds text or missing values.
+        """
+        coefs = self._edge_coefficients()
+        ((baseline, alpha),) = coefs["baseline"].items()
+        base = net._edge_weight(baseline, baseline)
+        closed = np.isinf(base)
+        base[closed] = 0
+        factor = np.full(len(base), alpha)
+        for term, coef in coefs["multiplier"].items():
+            factor += coef * _edge_feature(net, term)
+        time = base * factor
+        for term, coef in coefs["additive"].items():
+            time += coef * _edge_feature(net, term)
+        length = _edge_feature(net, "length")
+        speed = {name: kph * _KMH_TO_MS for name, kph in coefs["setting"].items()}
+        time = np.clip(time, length / speed["max_speed_kph"], length / speed["min_speed_kph"])
+        time[closed] = np.inf
+        return pd.Series(time)
+
+    def _edge_coefficients(self) -> dict[str, dict[str, float]]:
+        """The coefficient of each term, by kind; raises unless they make a model of edge times."""
+        table = self._coefficients
+        model = table["model"].iloc[0]
+        if model != "edge_weights":
+            raise DataError(f"`apply` is for a model `edge_weights`, and this one is `{model}`.")
+        coefs: dict[str, dict[str, float]] = {kind: {} for kind in _EDGE_KINDS}
+        for kind, term, coef in table[["kind", "term", "coef"]].itertuples(index=False):
+            if kind not in coefs:
+                raise DataError(
+                    f"A model `edge_weights` has no kind `{kind}`; its kinds are "
+                    f"`{'`, `'.join(_EDGE_KINDS)}`."
+                )
+            if term in coefs[kind]:
+                raise DataError(
+                    f"The table has the {kind} `{term}` twice. `apply` takes the rows of one "
+                    "profile, which `FitResult.from_coefficients` checks."
+                )
+            coefs[kind][term] = coef
+        if len(coefs["baseline"]) != 1:
+            raise DataError(
+                "A model `edge_weights` has one row of kind `baseline`, and this one has "
+                f"{len(coefs['baseline'])}."
+            )
+        speeds = coefs["setting"]
+        slowest, fastest = speeds.get("min_speed_kph", 0), speeds.get("max_speed_kph", 0)
+        if len(speeds) != 2 or not 0 < slowest <= fastest:
+            raise DataError(
+                "A model `edge_weights` has two settings, `min_speed_kph` and `max_speed_kph`, the "
+                f"first above 0 and not above the second. This one has {speeds}."
+            )
+        return coefs
+
+
+def _edge_feature(net: Network, name: str) -> np.ndarray:
+    """An edge column as float64; raises on missing and infinite values."""
+    values = net._numbers(name, "edges")
+    invalid = ~np.isfinite(values)
+    if invalid.any():
+        raise DataError(
+            f"`{name}` is missing or infinite on {invalid.sum()} edges, e.g. "
+            f"{list(net._edge_id_index[invalid][:3])}."
+        )
+    return values
+
+
+# ---------------------------------------------------------------------------
+# Calibration on a `networkx` graph
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -713,6 +891,8 @@ def snap_counters_to_edges(
 
     Unmatched counters get all-NA rows — drop with `result.dropna(subset=['u'])`.
     """
+    from aperta import geo_processing  # not at the top: it needs the package, which needs us
+
     if bidirectional is None:
         bidirectional = not graph.is_directed()
     if bearing_column not in counters.columns:

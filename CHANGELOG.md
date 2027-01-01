@@ -85,9 +85,16 @@ changes may occur in 0.x releases.
   edge that is closed at the start stays closed.
 - `flows.congestion_index`: volume over capacity to a power, with an optional cap, as a feature for
   a model of travel times.
+- `FitResult` (module `calibration`): a fitted model as the table of its coefficients, one row per
+  coefficient. `coefficients` gives the table, to write to a file, and `FitResult.from_coefficients`
+  builds the model from it again, so a model can be used without the data it was fitted to.
+  `apply` returns the calibrated time on each edge of any `Network` that has the columns of the
+  model. It differs from 0.4's `apply_edge_durations` in two cases: an edge that is closed (`inf`)
+  stays closed, where 0.4 opened it at the lowest speed, and a column that is not there or has gaps
+  raises, where 0.4 counted it as 0.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
-  `ap.RouteSet`, the modules `ap.network`, `ap.snap`, `ap.prep`, `ap.od`, `ap.routing`, `ap.costs`
-  and `ap.flows`, and the exceptions in `ap.errors`.
+  `ap.RouteSet`, `ap.FitResult`, the modules `ap.network`, `ap.snap`, `ap.prep`, `ap.od`,
+  `ap.routing`, `ap.costs`, `ap.calibration` and `ap.flows`, and the exceptions in `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 
