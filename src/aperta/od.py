@@ -30,8 +30,8 @@ from aperta._checks import (
     _as_offsets,
     _as_positions,
     _check_length,
+    _check_same_crs,
     _check_size,
-    _crs_name,
     _layer_ids,
     _places,
     _positions,
@@ -322,11 +322,7 @@ def flat(orig, dest, r: float, *, include_self: bool = True) -> _Flat:
         raise DataError(f"`r` must be a distance above 0, not {r!r}.")
     orig_ids, orig_xy = _places(orig, "orig")
     dest_ids, dest_xy = _places(dest, "dest")
-    if orig.crs != dest.crs:
-        raise DataError(
-            f"`orig` is in {_crs_name(orig.crs)} and `dest` in {_crs_name(dest.crs)}. Bring them "
-            "into one coordinate system with `to_crs`."
-        )
+    _check_same_crs(orig.crs, "`orig`", dest.crs, "`dest`")
     return _Flat(orig_ids, orig_xy, dest_ids, dest_xy, float(r), include_self)
 
 

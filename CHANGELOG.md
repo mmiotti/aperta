@@ -12,21 +12,33 @@ changes may occur in 0.x releases.
   edge arrays with `Network.from_arrays`. Edges are named by `(u, v, key)`, parallel edges
   included; integer and string ids keep their type. Weights and features are named columns:
   `with_node_columns` and `with_edge_columns` join them by id or, for per-edge results, take them
-  by position, and return a new network. Nodes are stored in an order that makes searches
+  by position, and return a new network. A column holds numbers, booleans or text, or categories of
+  these. Integers that a gap would round, such as H3 ids, raise, and so do categories of anything
+  else, such as dates. Nodes are stored in an order that makes searches
   faster, so values are looked up by id; `fingerprint` identifies that order. The node column
   `eligible` marks the largest strongly connected component, `prune` drops the rest, and
   `network.eligible_nodes` gives the component that is left when edges are closed.
 - `Network.from_networkx`: a network from a networkx graph, directed or not, such as OSMnx returns
   it. Attributes become columns, and a list, which OSMnx makes where it merges ways, becomes its
-  first element. An undirected edge becomes two directed ones, with its line turned around for the
-  second. `Network.to_networkx` gives a directed graph back, in the form that OSMnx reads.
+  first element. An undirected edge becomes two directed ones with the same attributes, and with its
+  line turned around for the second. `Network.to_networkx` gives a directed graph back, in the form
+  that OSMnx reads.
 - The edge column `geometry` holds the lines of the edges. `Network.to_gdfs` returns the nodes and
   the edges as GeoDataFrames, with a straight line for an edge that has none.
 - `Network.save` and `Network.load`: a network as a directory of files (NumPy, JSON, and WKB for the
   lines), without pickle. It loads much faster than a GraphML file: 5 million edges with their
   lines and 140 columns take about 4 seconds. The loaded network has the order and the fingerprint
   of the saved one, so tables built on that one stay valid. Saving to the directory of the same
-  network adds or replaces columns; a directory of another network raises.
+  network adds or replaces columns; a directory of another network raises, and so does loading a
+  column file that does not have one value per node or edge.
+- `snap.to_nodes` (module `snap`): the nearest eligible node of each place and its distance, as the
+  table that `routing.route` takes as `snap=` and `costs.door_to_door` as `access=`. With
+  `max_distance`, a place too far from the network has no node. `eligible=` chooses from other
+  nodes, such as those that can still be reached when edges are closed. Places in another
+  coordinate system than the network raise.
+- `prep.nodes_to_edges` (module `prep`): node columns as values of the edges, such as the mean of
+  the two end nodes, so that a feature of the nodes can enter the travel time of the edges. Along a
+  route, those means count each node on the way once.
 - `routing.route`: costs on a `Network` for pairs of places, on several threads, with an optional
   cutoff. `snap=` gives the node of each place; places that share a node are searched once. The
   result is a table between nodes, without the time between a place and its node. An `inf` edge
@@ -74,8 +86,8 @@ changes may occur in 0.x releases.
 - `flows.congestion_index`: volume over capacity to a power, with an optional cap, as a feature for
   a model of travel times.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
-  `ap.RouteSet`, the modules `ap.network`, `ap.od`, `ap.routing`, `ap.costs` and `ap.flows`, and
-  the exceptions in `ap.errors`.
+  `ap.RouteSet`, the modules `ap.network`, `ap.snap`, `ap.prep`, `ap.od`, `ap.routing`, `ap.costs`
+  and `ap.flows`, and the exceptions in `ap.errors`.
 
 ## [0.4.5a0] — 2026-12-23
 

@@ -171,6 +171,13 @@ class EdgeIdentityTests(unittest.TestCase):
         self.assertEqual(net.edges.loc[0, ["u", "v", "key"]].tolist(), [big, 7, 0])
         self.assertEqual(net.edges["u"].dtype.kind, "i")
 
+    def test_large_keys_of_mixed_integer_types_stay_exact(self):
+        # NumPy turns a uint64 beside another integer into a float, and `big` into `big + 1`
+        big = 631_243_922_056_054_783
+        keys = [np.uint64(big), big + 1]
+        net = ap.Network.from_arrays([1, 2], [0, 1], [0, 0], [1, 1], [2, 2], keys)
+        self.assertEqual(net.edges["key"].tolist(), [big, big + 1])
+
     def test_string_ids_stay_apart_even_when_they_look_like_the_same_number(self):
         net = ap.Network.from_arrays(
             ["01", "1"],
@@ -421,6 +428,21 @@ class EdgeColumnTests(unittest.TestCase):
         with self.assertRaisesRegex(DataError, "`a`"):
             toy_network().with_edge_columns(a=[["primary", "secondary"]] * 10)
 
+    def test_categories_that_are_not_text_numbers_or_booleans_raise(self):
+        for name, values in {
+            "intervals": pd.cut([30, 50] * 5, [0, 40, 120]),
+            "pairs": pd.Categorical([(1, 2), (1, 3)] * 5),
+            "days": pd.Categorical(pd.date_range("2026-01-01", periods=10)),
+            "text and numbers": pd.Categorical(["a", 1] * 5),
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(DataError, "`a`.*into strings"):
+                toy_network().with_edge_columns(a=values)
+        for values in (["x", None], [30, 50], [0.5, 1.5], [True, False], [None, None]):
+            given = pd.Series(values * 5, dtype="category", name="a")
+            with self.subTest(values):
+                column = toy_network().with_edge_columns(a=given).edges["a"]
+                pd.testing.assert_series_equal(column, given)
+
     def test_booleans_with_gaps_raise_and_say_so(self):
         for values in ([True] * 9 + [None], pd.array([True] * 9 + [None], dtype="boolean")):
             with self.assertRaisesRegex(DataError, "`a`.*gaps"):
@@ -455,6 +477,17 @@ class EdgeColumnTests(unittest.TestCase):
         floats = [1e20, np.inf, None, 3, *[0.5] * 6]
         column = toy_network().with_edge_columns(a=floats).edges["a"]
         self.assertEqual(column[:2].tolist(), [1e20, np.inf])
+
+    def test_integers_that_would_become_float32_raise_from_its_bound_on(self):
+        # Beside a float32 of NumPy an int32 becomes float32, which is exact below 2**24
+        gap32 = np.float32("nan")
+        with self.assertRaisesRegex(DataError, r"`a`.*2\*\*24"):
+            toy_network().with_edge_columns(a=[np.int32(2**24 + 1)] * 9 + [gap32])
+        # Below the bound, and where the gap makes them float64, they are exact
+        for number, gap in ((np.int32(2**24 - 1), gap32), (np.int32(2**24 + 1), None)):
+            with self.subTest(number):
+                column = toy_network().with_edge_columns(a=[number] * 9 + [gap]).edges["a"]
+                self.assertEqual(column[:9].tolist(), [int(number)] * 9)
 
 
 class NodeColumnTests(unittest.TestCase):

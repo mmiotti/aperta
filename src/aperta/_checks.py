@@ -128,29 +128,43 @@ def _crs_name(crs: pyproj.CRS | None) -> str:
     return "no CRS" if crs is None else crs.to_string()
 
 
+def _check_same_crs(
+    crs: pyproj.CRS | None, name: str, other_crs: pyproj.CRS | None, other_name: str
+) -> None:
+    """Raises unless two inputs have the same CRS, or both have none."""
+    if crs != other_crs:
+        raise DataError(
+            f"{name} is in {_crs_name(crs)} and {other_name} in {_crs_name(other_crs)}. Bring them "
+            "into one coordinate system with `to_crs`."
+        )
+
+
 def _as_column(values, name: str) -> np.ndarray | pd.Categorical:
-    """A column as numbers or booleans, or as categorical codes for strings. Integers with gaps
-    become floats; raises on integers too large for that. The result can share the memory of
-    `values`: a caller that keeps it copies it."""
+    """A column as numbers, booleans or categories, which strings become. Integers with gaps become
+    floats; raises on integers too large for that. The result can share the memory of `values`: a
+    caller that keeps it copies it."""
     series = pd.Series(values, copy=False).infer_objects()
     if series.dtype == object:  # numbers beside `pd.NA`, which beside NaN are floats
         series = series.mask(series.isna(), np.nan).infer_objects()
     kind = pd.api.types.infer_dtype(series)
     if kind == "empty":  # no value on any row, or no rows: numbers that are all missing
         return np.full(len(series), np.nan)
+    if kind == "categorical" and pd.api.types.infer_dtype(series.cat.categories) != "string":
+        _as_column(series.cat.categories, name)  # raises unless a column could hold the categories
     if kind in ("string", "categorical"):
         return pd.Categorical(series)
     array = series.to_numpy()
     if array.dtype.kind == "f" and getattr(getattr(values, "dtype", None), "kind", None) != "f":
         # The values were not all floats before: look for integers that the change has rounded
-        large = np.abs(array) >= 2.0**53
+        bits = np.finfo(array.dtype).nmant + 1  # 53 for float64, 24 for float32
+        large = np.abs(array) >= 2.0**bits
         if large.any() and any(
             isinstance(value, (int, np.integer)) for value in np.asarray(values, object)[large]
         ):
             raise DataError(
-                f"Column `{name}` holds integers above 2**53 beside gaps or decimals. That makes "
-                "them floats, which cannot tell such integers apart. Fill the gaps, or pass the "
-                "column as strings."
+                f"Column `{name}` holds integers above 2**{bits} beside gaps or decimals. That "
+                "makes them floats, which cannot tell such integers apart. Fill the gaps, or pass "
+                "the column as strings."
             )
     if array.dtype.kind in "biuf":
         return array
@@ -159,7 +173,10 @@ def _as_column(values, name: str) -> np.ndarray | pd.Categorical:
             f"Column `{name}` holds booleans with gaps, and a boolean cannot be missing. Fill "
             "the gaps, or pass the column as numbers (1, 0 and NaN)."
         )
-    raise DataError(f"Column `{name}` must hold numbers, booleans or strings.")
+    raise DataError(
+        f"Column `{name}` must hold numbers, booleans or strings, or categories of these. Turn "
+        "other values, such as dates, into strings."
+    )
 
 
 def _as_numbers(values, name: str, dtype: type | None = np.float64) -> np.ndarray:

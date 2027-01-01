@@ -253,13 +253,34 @@ class LineTests(unittest.TestCase):
         net = ap.Network.from_networkx(town_graph(nx.MultiGraph))
         self.assertEqual(lines(net), self.BOTH_WAYS)
 
-    def test_lines_that_say_nothing_about_their_direction_are_still_each_other_s_reverse(self):
-        # 1 and 2 are at the same place, and the line between them is closed
-        graph = nx.MultiGraph()
-        graph.add_nodes_from([(1, {"x": 0, "y": 0}), (2, {"x": 0, "y": 0})])
-        graph.add_edge(1, 2, geometry=LineString([(0, 0), (5, 0), (5, 5), (0, 0)]))
-        found = lines(ap.Network.from_networkx(graph))
-        self.assertEqual(found[1, 2, 0], found[2, 1, 0][::-1])
+    def test_line_that_says_nothing_about_its_direction_stays_as_it_is_on_the_first_edge(self):
+        # Of the two directions, the one that comes first in the network keeps the line
+        for name, x, points in (
+            ("closed line", 100, [(0, 0), (5, 0), (5, 5), (0, 0)]),
+            ("two nodes at one place", 0, [(0, 0), (5, 0), (5, 5)]),
+        ):
+            graph = nx.MultiGraph()
+            graph.add_nodes_from([(1, {"x": 0, "y": 0}), (2, {"x": x, "y": 0})])
+            graph.add_edge(1, 2, geometry=LineString(points))
+            net = ap.Network.from_networkx(graph)
+            first, second = edge_ids(net)
+            with self.subTest(name):
+                self.assertEqual(lines(net), {first: points, second: points[::-1]})
+
+    def test_undirected_view_of_a_directed_graph_gives_both_directions_one_set_of_values(self):
+        # The view keeps the attributes of 1 -> 2 and of 2 -> 1 apart, but lists one edge
+        there = [(0, 0), (50, 30), (100, 0)]
+        for kind in (nx.MultiDiGraph, nx.DiGraph):
+            graph = kind()
+            graph.add_nodes_from([(1, {"x": 0, "y": 0}), (2, {"x": 100, "y": 0})])
+            graph.add_edge(1, 2, time=10.0, geometry=LineString(there))
+            graph.add_edge(2, 1, time=12.0, geometry=LineString([(100, 0), (50, -30), (0, 0)]))
+            view = graph.to_undirected(as_view=True)
+            with self.subTest(kind):
+                self.assertEqual(list(view.edges(data="time")), [(1, 2, 10.0)])
+                net = ap.Network.from_networkx(view)
+                self.assertEqual(by_edge(net, "time"), {(1, 2, 0): 10.0, (2, 1, 0): 10.0})
+                self.assertEqual(lines(net), {(1, 2, 0): there, (2, 1, 0): there[::-1]})
 
     def test_lines_that_end_beside_their_nodes_are_turned_by_the_nearer_end(self):
         # As after moving nodes: the line from about 2 to about 1 belongs to (2, 1)
@@ -389,6 +410,16 @@ class ToNetworkxTests(unittest.TestCase):
             values += [*edge[:3], *edge[3].values()]
         self.assertEqual({type(value) for value in values}, {int, float, bool, str})
         self.assertIsNone(graph.graph["crs"])
+
+    def test_integer_categories_with_a_gap_come_out_exactly(self):
+        # Two H3 ids that are the same number as floats, which a gap makes of integers in an array
+        cells = [631_243_922_056_054_783, 631_243_922_056_054_784, None]
+        columns = {"cell": pd.Categorical(cells)}
+        u, v = [1, 2, 3], [2, 3, 1]
+        net = ap.Network.from_arrays(u, [0, 1, 2], [0, 0, 0], u, v, edge_columns=columns)
+        found = {tail: cell for tail, _, cell in net.to_networkx().edges(data="cell")}
+        self.assertEqual(found, dict(zip(u, cells)))
+        self.assertIs(type(found[1]), int)
 
     def test_changing_the_graph_does_not_change_the_network(self):
         net = ap.Network.from_networkx(town_graph(nx.MultiDiGraph))

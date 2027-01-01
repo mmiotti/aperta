@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import networkx as nx
 import numpy as np
@@ -107,6 +108,7 @@ class RoundTripTests(FilesTests):
             "one text": ["same", "same", "same"],
             "category": pd.Categorical(["large", None, "small"], dtype=sizes),
             "category of numbers": pd.Categorical([30, None, 50]),
+            "category of booleans": pd.Categorical([True, None, False]),
             "no value": [None, None, None],
         }
         ids = [7, 8, 9]
@@ -114,14 +116,6 @@ class RoundTripTests(FilesTests):
             ids, [0, 1, 2], [0, 0, 0], [7, 8, 9], [8, 9, 7], edge_columns=columns
         ).with_node_columns(pd.DataFrame(columns, index=pd.Index(ids, name="node_id")))
         self.assert_same_network(self.saved_and_loaded(net), net)
-
-    def test_categories_that_are_neither_text_nor_numbers_raise(self):
-        intervals = pd.cut([30, 50, 30, 100], [0, 40, 120])
-        pairs = pd.Categorical([(1, 2), (1, 3), (1, 2), (2, 2)])
-        days = pd.Categorical(pd.date_range("2026-01-01", periods=4))
-        for name, column in {"intervals": intervals, "pairs": pairs, "days": days}.items():
-            with self.subTest(name), self.assertRaisesRegex(DataError, f"`{name}`.*into strings"):
-                block(**{name: column}).save(self.folder)
 
     def test_columns_have_any_name(self):
         # None of them would do as the name of a file, or two of them would share one
@@ -195,24 +189,30 @@ class ExistingDirectoryTests(FilesTests):
                     block(crs="+proj=tmerc +lon_0=9 +k=0.99996").save(self.folder / name)
 
 
+def full_disk():
+    """A disk that has space for the values of one column and none for the next."""
+    effects = [mock.DEFAULT, OSError("No space left on device")]
+    return mock.patch("numpy.save", wraps=np.save, side_effect=effects)
+
+
 class IncompleteDirectoryTests(FilesTests):
-    # Categories that are neither text nor numbers cannot be saved. `surface` is written before
-    INTERVALS = {"surface": ["ice"] * 4, "speed": pd.cut([30, 50, 30, 100], [0, 40, 120])}
+    # Of these two, `surface` is written before `speed`
+    COLUMNS = {"surface": ["ice"] * 4, "speed": [30, 50, 30, 100]}
 
     def test_a_save_that_fails_leaves_the_directory_as_it_was(self):
         length = [100, 80, 101, 81]
         net = block(surface=["paved", "gravel", "paved", None], length=length)
         net.save(self.folder)
-        with self.assertRaisesRegex(DataError, "`speed`.*interval"):
-            block(**self.INTERVALS).save(self.folder)
+        with full_disk(), self.assertRaisesRegex(OSError, "No space"):
+            block(**self.COLUMNS).save(self.folder)
         self.assert_same_network(ap.Network.load(self.folder), net)
         block(surface=["snow"] * 4).save(self.folder)
         expected = block(surface=["snow"] * 4, length=length)
         self.assert_same_network(ap.Network.load(self.folder), expected)
 
     def test_a_first_save_that_fails_leaves_no_network(self):
-        with self.assertRaises(DataError):
-            block(**self.INTERVALS).save(self.folder)
+        with full_disk(), self.assertRaisesRegex(OSError, "No space"):
+            block(**self.COLUMNS).save(self.folder)
         with self.assertRaisesRegex(DataError, "no saved Network.*manifest.json"):
             ap.Network.load(self.folder)
         net = block(ids=(5, 6, 7, 8))
@@ -249,6 +249,19 @@ class IncompleteDirectoryTests(FilesTests):
                 with self.assertRaisesRegex(DataError, "`speed`.*did not write"):
                     block(speed=[1, 2, 3, 4]).save(town)
         self.assertTrue(outside.exists())
+
+    def test_column_file_with_too_few_rows_raises_and_names_the_column(self):
+        # Such as one that was copied in from the directory of another network
+        net = block(speed=[30, 50, 30, 30])
+        net = net.with_node_columns(level=pd.Series([1, 2, 3, 4], index=[1, 2, 3, 4]))
+        for what, name in (("nodes", "level"), ("edges", "speed")):
+            folder = self.folder / name
+            net.save(folder)
+            file = next(folder.glob(f"*{name}*.npy"))
+            np.save(file, np.load(file)[:3])
+            with self.subTest(name):
+                with self.assertRaisesRegex(DataError, f"`{name}` has 3 values for 4 {what}"):
+                    ap.Network.load(folder)
 
     def test_files_of_two_networks_raise(self):
         block().save(self.folder)

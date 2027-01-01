@@ -15,7 +15,8 @@ import aperta as ap
 from aperta import RouteFeature
 from aperta.costs import door_to_door
 from aperta.flows import edge_volumes, move_destinations, sample_destinations
-from aperta.network_processing import get_nested_edge_betweenness
+from aperta.network_processing import aggregate_nodes_to_edges, get_nested_edge_betweenness
+from aperta.network_snap import snap_to_network_nodes
 from aperta.od_pairs import TieredODNodePairs, get_pairs, reindex_by_geo_unit
 from aperta.overhead import add_geo_overheads
 from aperta.routing import (
@@ -27,7 +28,7 @@ from aperta.routing import (
     tiered_path_costs,
 )
 from aperta.traffic_flows import _bin_adjusted_scores
-from tests.towns import by_pair, edge_ids, random_town, town_homes, town_trips
+from tests.towns import by_pair, edge_ids, layer, random_town, town_homes, town_trips
 
 
 def old_by_pair(pairs, values):
@@ -149,6 +150,50 @@ class NetworkxTests(unittest.TestCase):
             reached.append(np.isfinite(list(old.values())).mean())
         self.assertGreater(len(net.edges), 1.9 * len(town.edges))
         self.assertGreater(min(reached), 0.5)
+
+
+class SnapTests(unittest.TestCase):
+    """`snap.to_nodes` against the snap of 0.4: 1,000 points in and around a town, of which some
+    have a node nearest to them that is not eligible."""
+
+    def test_nodes_and_distances_equal_those_of_0_4(self):
+        rng = np.random.default_rng(7)
+        net = random_town(rng)
+        points = layer(dict(enumerate(rng.uniform(-300, 2000, (1000, 2)), 5000)))
+        nodes = net.nodes
+        eligible = set(nodes.index[nodes["eligible"]])
+        graph = net.to_networkx()
+        for cap in (None, 60):
+            with self.subTest(cap):
+                found = ap.snap.to_nodes(net, points, max_distance=cap)
+                ids, distances = snap_to_network_nodes(
+                    points, graph, max_distance=cap, eligible_node_ids=eligible
+                )
+                pd.testing.assert_index_equal(found.index, ids.index)
+                np.testing.assert_array_equal(found["node_id"].astype(float), ids.astype(float))
+                np.testing.assert_allclose(found["distance"], distances, rtol=1e-9)
+        self.assertTrue(200 < ids.notna().sum() < 800)
+        anywhere, _ = snap_to_network_nodes(points, graph)
+        self.assertGreater((~anywhere.isin(eligible)).sum(), 5)
+
+
+class NodesToEdgesTests(unittest.TestCase):
+    """`prep.nodes_to_edges` against the function of 0.4, on values of which a fifth is missing."""
+
+    def test_values_equal_those_of_0_4(self):
+        rng = np.random.default_rng(8)
+        net = random_town(rng)
+        nodes = pd.DataFrame(rng.normal(size=(len(net.nodes), 2)), net.nodes.index, ["a", "b"])
+        nodes = nodes.where(rng.random(nodes.shape) > 0.2)
+        net = net.with_node_columns(nodes)
+        for how in ("mean", "sum", "min", "max"):
+            with self.subTest(how):
+                old = aggregate_nodes_to_edges(
+                    nodes, ["a", "b"], net.to_networkx(), aggregator=how
+                ).loc[edge_ids(net)]
+                found = ap.prep.nodes_to_edges(net, ["a", "b"], how=how)
+                self.assertEqual(list(found), list(old))
+                np.testing.assert_allclose(found, old, rtol=1e-12)
 
 
 class DoorToDoorTests(unittest.TestCase):

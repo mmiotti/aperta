@@ -68,7 +68,7 @@ def save(
             stem = f"{group}_{readable}_{manifest['columns_written']}"
             if name in listed:
                 replaced += listed[name]["files"]
-            listed[name] = _save_column(folder, stem, name, column)
+            listed[name] = _save_column(folder, stem, column)
     new = folder / "manifest.json.new"
     new.write_text(json.dumps(manifest, indent=2, default=pyproj.CRS.to_string), encoding="utf-8")
     new.replace(folder / "manifest.json")
@@ -130,17 +130,11 @@ def _check_same(folder: Path, kind: str, manifest: dict, metadata: dict, structu
         )
 
 
-def _save_column(folder: Path, stem: str, name: str, column: np.ndarray | pd.Categorical) -> dict:
-    """Write a column to files named `stem` and return its entry in the manifest: its type and its
-    files, the `.npy` first."""
+def _save_column(folder: Path, stem: str, column: np.ndarray | pd.Categorical) -> dict:
+    """Write a column (from `_checks._as_column`, or of lines) to files named `stem` and return its
+    entry in the manifest: its type and its files, the `.npy` first."""
     entry: dict = {"type": "array", "files": [f"{stem}.npy"]}
     if isinstance(column, pd.Categorical):
-        values = pd.api.types.infer_dtype(column.categories)
-        if values not in ("string", "integer", "floating", "boolean", "empty"):
-            raise DataError(
-                f"Column `{name}` has categories that are neither text nor numbers ({values}), "
-                "which cannot be saved. Turn them into strings."
-            )
         files = [f"{stem}.npy", f"{stem}.json"]
         entry = {"type": "categories", "files": files, "ordered": bool(column.ordered)}
         categories = json.dumps(column.categories.tolist())

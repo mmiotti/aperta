@@ -36,6 +36,7 @@ from aperta._checks import (
     _as_numbers,
     _check_length,
     _check_none_missing,
+    _check_same_crs,
     _crs_name,
     _positions,
     _unique_ids,
@@ -118,9 +119,9 @@ class Network:
                 None numbers the edges of each `(u, v)` 0, 1, ... in the order passed.
             crs: Coordinate reference system, in any form pyproj reads.
             node_columns: Further values per node, by name: numbers, booleans or strings
-                (stored as categories). Integers with missing values are stored as floats, and
-                a column without any value as numbers, all missing. Not named `node_id`,
-                `eligible` or `geometry`.
+                (stored as categories), or categories of any of these. Integers with missing
+                values are stored as floats, and a column without any value as numbers, all
+                missing. Not named `node_id`, `eligible` or `geometry`.
             edge_columns: The same per edge, such as lengths, times and the caller's own edge
                 ids. Not named `edge_id`, `u`, `v`, `key` or `reverse_of`. The column `geometry`
                 holds the edges' lines: shapely LineStrings from `u` to `v` in the coordinates
@@ -151,7 +152,7 @@ class Network:
             # `infer_dtype` does not see missing values in an array with a type of its own
             # (`Int64`): there it answers from the type alone
             _check_none_missing(pd.Index(key), "key")
-        key = np.asarray(key).astype(np.int64)
+        key = np.asarray(key, dtype=np.int64)  # at once: NumPy makes mixed integer types floats
         _check_length(key, m, "key", "edges")
         repeated = pd.DataFrame({"u": tail, "v": head, "key": key}).duplicated().to_numpy()
         if repeated.any():
@@ -217,7 +218,7 @@ class Network:
                 The edge attribute `geometry` is the line of an edge. In a directed graph it has
                 to lead from `u` to `v`. In an undirected one it can lead either way: each of the
                 two directions gets it turned so that its ends are nearest to that direction's
-                `u` and `v`.
+                `u` and `v`, by distances in the units of the CRS, also where those are degrees.
 
                 Pass an undirected graph as it is, and make it undirected last.
                 `graph.to_directed()` gives one direction of each street a line that leads
@@ -235,6 +236,15 @@ class Network:
             edges = both_ways.edges(keys=True, data=True)
         else:
             edges = ((u, v, 0, attributes) for u, v, attributes in both_ways.edges(data=True))
+        if not graph.is_directed():
+            # Both directions get the attributes from the same end, the one the graph lists the
+            # edge from: an undirected view of a directed graph can hold others at each end.
+            # (A graph without parallel edges ignores the key.)
+            order = {node: i for i, node in enumerate(graph)}
+            edges = (
+                (u, v, key, attributes if order[u] <= order[v] else graph.get_edge_data(v, u, key))
+                for u, v, key, attributes in edges
+            )
         # No list of the edges: on a national network it would hold about 1 GB to the end
         u, v, key, attributes = tuple(zip(*edges)) or ((), (), (), ())
         net = cls.from_arrays(
@@ -372,7 +382,7 @@ class Network:
         Raises:
             DataError: if the directory holds another network, which is one with other nodes,
                 edges, coordinates or CRS, or with other links between the two directions of a
-                street; and on a category column whose categories are neither text nor numbers.
+                street.
         """
         integers = self._node_id.dtype.kind in "iu"
         structure = {
@@ -398,8 +408,8 @@ class Network:
         Raises:
             DataError: if the directory holds no network, such as after a first save that was
                 interrupted, or one in another version of the format, if the nodes and edges
-                are not those that the manifest was written for, and if the manifest names a
-                file outside the directory.
+                are not those that the manifest was written for, if a column does not have one
+                value for each of them, and if the manifest names a file outside the directory.
         """
         metadata, structure, columns = _io.load(Path(path), "Network")
         crs = metadata["crs"]
@@ -415,6 +425,9 @@ class Network:
                 f"The files in `{path}` do not belong together: the nodes and edges in "
                 "`structure.npz` do not have the fingerprint in `manifest.json`."
             )
+        for what, group in columns.items():
+            for name, column in group.items():
+                net._check_order(column, name, what)
         return net
 
     def with_node_columns(self, table: pd.DataFrame | None = None, /, **columns) -> "Network":
@@ -697,11 +710,8 @@ def _as_lines(values, crs: pyproj.CRS | None) -> np.ndarray:
     # The CRS is on the array of a geometry column, also in a plain table; lines in a list or
     # an array of objects have none
     own = getattr(getattr(values, "array", values), "crs", None)
-    if own is not None and own != crs:
-        raise DataError(
-            f"The edge column `geometry` is in {_crs_name(own)} and the network in "
-            f"{_crs_name(crs)}. Bring them into one coordinate system with `to_crs`."
-        )
+    if own is not None:
+        _check_same_crs(own, "The edge column `geometry`", crs, "the network")
     lines = _as_objects(values)
     others = {type(line) for line in lines} - {shapely.LineString, type(None)}
     if others:
@@ -714,6 +724,8 @@ def _as_lines(values, crs: pyproj.CRS | None) -> np.ndarray:
 
 def _as_objects(values) -> np.ndarray:
     """A copy of the values as an array of Python objects, with None for a missing one."""
+    if isinstance(values, pd.Categorical):
+        values = values.astype(object)  # NumPy would make integers beside a gap floats
     objects = np.array(values, dtype=object)
     objects[pd.isna(objects)] = None
     return objects
