@@ -22,6 +22,11 @@ changes may occur in 0.x releases.
   second. `Network.to_networkx` gives a directed graph back, in the form that OSMnx reads.
 - The edge column `geometry` holds the lines of the edges. `Network.to_gdfs` returns the nodes and
   the edges as GeoDataFrames, with a straight line for an edge that has none.
+- `Network.save` and `Network.load`: a network as a directory of files (NumPy, JSON, and WKB for the
+  lines), without pickle. It loads much faster than a GraphML file: 5 million edges with their
+  lines and 140 columns take about 4 seconds. The loaded network has the order and the fingerprint
+  of the saved one, so tables built on that one stay valid. Saving to the directory of the same
+  network adds or replaces columns; a directory of another network raises.
 - `routing.route`: costs on a `Network` for pairs of places, on several threads, with an optional
   cutoff. `snap=` gives the node of each place; places that share a node are searched once. The
   result is a table between nodes, without the time between a place and its node. An `inf` edge

@@ -130,8 +130,9 @@ def _crs_name(crs: pyproj.CRS | None) -> str:
 
 def _as_column(values, name: str) -> np.ndarray | pd.Categorical:
     """A column as numbers or booleans, or as categorical codes for strings. Integers with gaps
-    become floats; raises on integers too large for that."""
-    series = pd.Series(values).infer_objects()
+    become floats; raises on integers too large for that. The result can share the memory of
+    `values`: a caller that keeps it copies it."""
+    series = pd.Series(values, copy=False).infer_objects()
     if series.dtype == object:  # numbers beside `pd.NA`, which beside NaN are floats
         series = series.mask(series.isna(), np.nan).infer_objects()
     kind = pd.api.types.infer_dtype(series)

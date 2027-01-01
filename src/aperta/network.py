@@ -3,7 +3,8 @@
 A `Network` is built once, from node and edge arrays (`Network.from_arrays`) or from a
 networkx graph (`Network.from_networkx`), and never changed. Edge weights, features and
 results are columns: `with_node_columns` and `with_edge_columns` return a new `Network` that
-shares everything else with the old one.
+shares everything else with the old one. `Network.save` writes a network to a directory, and
+`Network.load` reads it back.
 
 **Ids and positions.** Callers name nodes by their ids and edges by `(u, v, key)`, or by
 the string `u:v:key` (an `edge_id`). Inside, nodes and edges are numbered by position, in
@@ -16,6 +17,8 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from functools import cached_property
+from os import PathLike
+from pathlib import Path
 from typing import Any
 
 import geopandas as gpd
@@ -27,6 +30,7 @@ import shapely
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, reverse_cuthill_mckee
 
+from aperta import _io
 from aperta._checks import (
     _as_column,
     _as_numbers,
@@ -47,7 +51,7 @@ _RESERVED_COLUMNS = {
 
 class Network:
     """An immutable directed network for routing. Build one with `Network.from_arrays` or
-    `Network.from_networkx`.
+    `Network.from_networkx`, or read a saved one with `Network.load`.
 
     Every edge is directed, from `u` to `v`; a two-way street is two edges. Parallel edges
     (same `u` and `v`, different `key`) and self-loops are kept.
@@ -324,6 +328,9 @@ class Network:
         every other column is an attribute, which a node or an edge without a value does not have.
         Left out are `eligible` and the link between the two directions of a street, which are
         the network's own.
+
+        `from_networkx` makes the same network of it by id, but in another order: positions and
+        the fingerprint differ. To keep a network as it is, use `save`.
         """
         graph = nx.MultiDiGraph(crs=self._crs)
         # The coordinates come last, to win over a caller's column of the same name
@@ -345,6 +352,70 @@ class Network:
         ends = np.column_stack([self._tail[gap], self._head[gap]])
         lines[gap] = shapely.linestrings(self._x[ends], self._y[ends])
         return self.nodes, gpd.GeoDataFrame(self.edges, geometry=lines, crs=self._crs)
+
+    def save(self, path: str | PathLike) -> None:
+        """Write the network to a directory, for `Network.load`.
+
+        The directory holds one or two files per column: NumPy arrays, JSON for the categories of
+        text, and well-known binary for the lines. Nothing is pickled.
+
+        If it already holds this network, the columns are added to the ones that are there. A
+        column of the same name is replaced, and columns that this network does not have stay.
+        A save that is interrupted or fails does not change what `Network.load` reads, but it can
+        leave files that nothing uses. A directory takes one save at a time: of two that overlap,
+        the columns of one are lost.
+
+        Args:
+            path: The directory. It is created if it does not exist, parents included. Other files
+                in it are left alone.
+
+        Raises:
+            DataError: if the directory holds another network, which is one with other nodes,
+                edges, coordinates or CRS, or with other links between the two directions of a
+                street; and on a category column whose categories are neither text nor numbers.
+        """
+        integers = self._node_id.dtype.kind in "iu"
+        structure = {
+            "node_id": np.asarray(self._node_id, dtype=None if integers else str),
+            "x": self._x,
+            "y": self._y,
+            "tail": self._tail,
+            "head": self._head,
+            "key": self._key,
+            "reverse_of": self._reverse_of,
+        }
+        metadata = {"crs": self._crs, "fingerprint": self.fingerprint}
+        columns = {"nodes": self._node_columns, "edges": self._edge_columns}
+        _io.save(Path(path), "Network", metadata, structure, columns)
+
+    @classmethod
+    def load(cls, path: str | PathLike) -> "Network":
+        """Read a network that `Network.save` wrote, with every column in the directory.
+
+        It has the order and the fingerprint of the saved one, so tables and results built on
+        that one are valid on it.
+
+        Raises:
+            DataError: if the directory holds no network, such as after a first save that was
+                interrupted, or one in another version of the format, if the nodes and edges
+                are not those that the manifest was written for, and if the manifest names a
+                file outside the directory.
+        """
+        metadata, structure, columns = _io.load(Path(path), "Network")
+        crs = metadata["crs"]
+        net = cls(
+            crs=None if crs is None else pyproj.CRS.from_user_input(crs),
+            node_id=pd.Index(structure.pop("node_id"), name="node_id"),
+            **structure,
+            node_columns=columns["nodes"],
+            edge_columns=columns["edges"],
+        )
+        if net.fingerprint != metadata["fingerprint"]:
+            raise DataError(
+                f"The files in `{path}` do not belong together: the nodes and edges in "
+                "`structure.npz` do not have the fingerprint in `manifest.json`."
+            )
+        return net
 
     def with_node_columns(self, table: pd.DataFrame | None = None, /, **columns) -> "Network":
         """A new network with node columns added or replaced, joined by `node_id`.
