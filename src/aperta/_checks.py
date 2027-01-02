@@ -108,11 +108,7 @@ def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
         raise DataError(
             f"`{end}` must be a GeoDataFrame or a GeoSeries, not a {type(layer).__name__}."
         )
-    if layer.crs is not None and layer.crs.is_geographic:
-        raise DataError(
-            f"`{end}` is in {_crs_name(layer.crs)}, in degrees, which are no distances. Project "
-            "it with `to_crs`."
-        )
+    _check_projected(layer.crs, f"`{end}`", "Project it with `to_crs`.")
     ids = _layer_ids(layer, end)
     centroids = layer.geometry.centroid
     xy = np.column_stack([centroids.x.to_numpy(float), centroids.y.to_numpy(float)])
@@ -124,8 +120,25 @@ def _places(layer, end: str) -> tuple[pd.Index, np.ndarray]:
     return ids, xy
 
 
+def _places_near(net_crs: pyproj.CRS | None, layer, end: str) -> tuple[pd.Index, np.ndarray]:
+    """`_places` of a layer whose distances from a network are wanted; raises unless the two are in
+    the same CRS, a projected one."""
+    _check_projected(net_crs, "The network", "Build it from projected coordinates.")
+    ids, xy = _places(layer, end)
+    _check_same_crs(layer.crs, f"`{end}`", net_crs, "the network")
+    return ids, xy
+
+
 def _crs_name(crs: pyproj.CRS | None) -> str:
     return "no CRS" if crs is None else crs.to_string()
+
+
+def _check_projected(crs: pyproj.CRS | None, name: str, advice: str) -> None:
+    """Raises on a geographic CRS. An input without one is taken to be in units of distance."""
+    if crs is not None and crs.is_geographic:
+        raise DataError(
+            f"{name} is in {_crs_name(crs)}, in degrees, which are no distances. {advice}"
+        )
 
 
 def _check_same_crs(
@@ -235,6 +248,17 @@ def _check_length(values, n: int, name: str, what: str) -> None:
         raise DataError(f"`{name}` must hold one value for each of {n} {what}, not {values!r}.")
     if len(values) != n:
         raise DataError(f"`{name}` has {len(values)} values for {n} {what}.")
+
+
+def _as_limit(limit: float | None, name: str) -> float:
+    """The limit of a cost or a distance as a float, `inf` for None; raises on one below 0."""
+    value = np.asarray(np.inf if limit is None else limit)
+    # Not `>= 0` is also true of NaN, which nothing is within
+    if value.ndim or value.dtype.kind not in "iuf" or not value >= 0:
+        raise DataError(
+            f"`{name}` must be a number from 0 up, or None for no limit, not {limit!r}."
+        )
+    return float(value)
 
 
 def _check_count(n: int, name: str, least: int = 1) -> None:

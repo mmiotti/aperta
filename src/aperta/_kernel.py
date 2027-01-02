@@ -48,7 +48,7 @@ import numba
 import numpy as np
 from numba import njit, prange
 
-from aperta._checks import _as_offsets, _as_positions, _check_count
+from aperta._checks import _as_limit, _as_offsets, _as_positions, _check_count
 from aperta.errors import DataError
 from aperta.network import Network
 
@@ -298,13 +298,8 @@ def _query(
             f"`target_weight` has the shape {target_weight.shape}; it needs one value for each "
             f"of the {len(targets)} targets."
         )
-    limit = np.asarray(np.inf if cutoff is None else cutoff)
-    # Not `>= 0` is also true of NaN, which no cost is within
-    if limit.ndim or limit.dtype.kind not in "iuf" or not limit >= 0:
-        raise DataError(
-            f"`cutoff` must be a number from 0 up, or None for no limit, not {cutoff!r}."
-        )
-    return _Query(origins, targets, offsets, shared, float(limit), volumes, target_weight)
+    limit = _as_limit(cutoff, "cutoff")
+    return _Query(origins, targets, offsets, shared, limit, volumes, target_weight)
 
 
 def _run(net: Network, graph, query, threads, reductions, *, route_offsets=None) -> _Out:

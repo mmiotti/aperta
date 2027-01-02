@@ -3,7 +3,8 @@ Calibration: models fitted to observations, such as travel times to those of obs
 
 A `FitResult` holds a fitted model as the table of its coefficients. It can be written to a file,
 read back and applied to any `Network` that has the columns of the model. `edge_weights` fits the
-times on the edges of a `Network`.
+times on the edges of a `Network`. `snap_counters_to_edges` finds the edge of a `Network` that each
+traffic counter stands at, to compare the volumes there.
 
 The other functions work on a `networkx.Graph`.
 
@@ -53,9 +54,19 @@ import geopandas as gpd
 import networkx as nx
 import numpy as np
 import pandas as pd
+import shapely
 
 from aperta import data_processing, geo_mapping, network_snap, routing
-from aperta._checks import _as_numbers, _as_weights, _check_columns, _check_count
+from aperta._checks import (
+    _as_limit,
+    _as_numbers,
+    _as_weights,
+    _check_columns,
+    _check_count,
+    _place_ids,
+    _places_near,
+    _positions,
+)
 from aperta.errors import DataError
 from aperta.network import Network
 from aperta.routing import RouteFeature, one_to_one
@@ -488,6 +499,115 @@ def _edge_feature(net: Network, name: str) -> np.ndarray:
             f"{list(net._edge_id_index[invalid][:3])}."
         )
     return values
+
+
+# ---------------------------------------------------------------------------
+# Traffic counters, on a `Network`
+# ---------------------------------------------------------------------------
+
+
+def snap_counters_to_edges(
+    net: Network,
+    counters: gpd.GeoDataFrame,
+    *,
+    max_distance: float | pd.Series | None = 50.0,
+    bearing_tol_deg: float = 20.0,
+    bearing_column: str = "bearing_deg",
+    eligible_edges: Callable[[pd.Series, gpd.GeoDataFrame], gpd.GeoDataFrame] | None = None,
+    bidirectional: bool = False,
+) -> pd.DataFrame:
+    """Finds the edge that each traffic counter counts: the nearest one that leads its way.
+
+    The nearest edge alone is often the wrong one. A counter counts one direction of a street, and
+    the other direction is as far away; a service road or a street that crosses can be nearer. So
+    an edge has to lead the way that the counter counts, where the edge is nearest to it::
+
+        found = calibration.snap_counters_to_edges(net, counters)
+        found = found.dropna(subset="u")
+        modeled = net.edges["volume"].iloc[net.edge_pos(found)].set_axis(found.index)
+
+    Args:
+        net: The network, with the lines of its edges in the edge column `geometry`. An edge
+            without one counts as a straight line between its nodes.
+        counters: The counters as points, indexed by unique ids, in the coordinate system of the
+            network, which has to be a projected one. One that counts both directions separately
+            is two rows.
+        max_distance: How far a counter can be from its edge at most, in the units of the coordinate
+            system. One number for all counters, or a Series with one for each, by its id, such as
+            a larger one for motorways. None: no limit, which is slow on a large network, as each
+            counter is compared with every edge.
+        bearing_tol_deg: How far the bearing of the edge can be from that of the counter at most.
+        bearing_column: Column of `counters` with the direction of the traffic that each counts,
+            in degrees from north clockwise (90 is east). Without a value, a counter gets no edge.
+        eligible_edges: A rule for which edges a counter can have, such as only motorways for a
+            counter on a motorway. It is called with the row of a counter and the edges within
+            `max_distance` of it, with their columns, and returns those that are eligible. None:
+            all of them.
+        bidirectional: Whether an edge that leads the opposite way fits too. The two directions of
+            a street then both fit, and the counter gets either one.
+
+    Returns:
+        A table with the edge as `u`, `v` and `key`, the `distance` of the counter from it, and how
+        far along its line, which leads from `u` to `v`, the nearest point is (`distance_along`),
+        both in the units of the coordinate system. It has one row per counter, in their order and
+        indexed by their ids. All values are missing for a counter without an edge. Integer ids have
+        a type that can be missing, such as `Int64`. Of several fitting edges at the same distance
+        it is any one, but the same one each time.
+
+    Raises:
+        DataError: On a network or counters in degrees, on counters in another coordinate system
+            than the network, on ids that are repeated or missing, on a counter without a geometry,
+            on a `bearing_column` that is missing or holds text, and on a `max_distance` that is not
+            a number from 0 up or, as a Series, is missing or infinite for a counter.
+    """
+    _places_near(net.crs, counters, "counters")
+    _check_columns(counters, "counters", [bearing_column])
+    bearings = _as_numbers(counters[bearing_column], bearing_column)
+    counters = counters.assign(**{bearing_column: bearings})
+    limit: float | pd.Series
+    if isinstance(max_distance, pd.Series):
+        ids = _place_ids(max_distance, "max_distance")
+        by_id = max_distance.iloc[_positions(ids, counters.index, "counter", "`max_distance`")]
+        limit = pd.Series(_as_weights(by_id, "max_distance", counters.index), counters.index)
+    else:
+        limit = _as_limit(max_distance, "max_distance")
+
+    def leads_its_way(counter: pd.Series, edge: pd.Series, match: dict) -> bool:
+        bearing = _bearing_at(edge.geometry, match["dist_along"])
+        return _angle_between(counter[bearing_column], bearing, bidirectional) <= bearing_tol_deg
+
+    _, edges = net.to_gdfs()
+    matches = geo_mapping.map_points_to_filtered_lines(
+        counters,
+        edges,
+        max_distance=limit,
+        eligible_lines=eligible_edges,
+        accept=leads_its_way,
+    )
+    ids = edges[["u", "v", "key"]]
+    # Integers in a type that has gaps: as floats, large ids would change
+    ids = ids.assign(**ids.select_dtypes("integer").convert_dtypes())
+    found = ids.reindex(matches["line_id"]).set_axis(counters.index)
+    return found.assign(distance=matches["distance"], distance_along=matches["dist_along"])
+
+
+def _bearing_at(line: shapely.LineString, distance_along: float) -> float:
+    """The bearing of a line this far along it, in degrees from north clockwise: that of its piece
+    there, at a bend that of the piece after it. NaN for a line of length 0."""
+    steps = np.diff(shapely.get_coordinates(line), axis=0)
+    length = np.hypot(*steps.T)
+    steps, length = steps[length > 0], length[length > 0]  # a repeated point has no bearing
+    if not len(steps):
+        return np.nan
+    dx, dy = steps[np.searchsorted(np.cumsum(length[:-1]), distance_along, side="right")]
+    return np.degrees(np.arctan2(dx, dy))
+
+
+def _angle_between(bearing: float, other: float, bidirectional: bool) -> float:
+    """The angle between two bearings, from 0 to 180; with `bidirectional` between two lines that
+    have no direction, from 0 to 90."""
+    angle = abs((bearing - other + 180) % 360 - 180)
+    return min(angle, 180 - angle) if bidirectional else angle
 
 
 # ---------------------------------------------------------------------------
@@ -1072,160 +1192,14 @@ def calibrate_edge_weights(
 #
 # Calibration of a modeled traffic-flow estimate (e.g. the flows
 # output from `traffic_flows.nested_node_sample` + betweenness) against
-# observed point counters. Two primitives:
-#
-#   * `snap_counters_to_edges` — assign each counter to the right network
-#     edge using a bearing-aware nearest-line match. The "right edge"
-#     part is critical: a counter sits next to two or more parallel
-#     edges (opposite directions, service roads, frontage roads) and
-#     naïve nearest-line picks the wrong one most of the time.
-#
-#   * `evaluate_against_counters` — compute correlation R², regression
-#     slope, and RMSE between modeled and observed AADT on the snapped
-#     edges. R² is scale-invariant (use it to pick distribution-shape
-#     params); slope tells the caller how to rescale absolute volumes
-#     (e.g. derive `trips_per_person_per_day`).
+# observed point counters: `snap_counters_to_edges` finds the edge of each
+# counter, and `evaluate_against_counters` compares the two there.
 #
 # Together these let a notebook do simple coordinate-descent calibration:
 # vary one parameter at a time, re-simulate flows, evaluate, plot the
 # error curve, user picks the minimum. The library doesn't ship a
 # coordinate-descent driver — too project-specific (simulation cost,
 # parameter set, stopping criterion vary too much).
-
-
-def snap_counters_to_edges(
-    counters: gpd.GeoDataFrame,
-    graph: nx.MultiDiGraph,
-    *,
-    max_distance: float | pd.Series = 50.0,
-    bearing_tol_deg: float = 20.0,
-    bearing_column: str = "bearing_deg",
-    eligible_edges: Callable[[pd.Series, gpd.GeoDataFrame], gpd.GeoDataFrame] | None = None,
-    bidirectional: bool | None = None,
-) -> pd.DataFrame:
-    """Snap directional traffic counters to the correct network edges.
-
-    Counters typically sit next to several parallel candidate edges (opposite
-    directions on the same road; service roads; frontage roads), so naïve
-    nearest-line matching picks the wrong edge most of the time. This
-    function adds a **bearing tolerance** filter — only edges whose local
-    bearing matches the counter's `bearing_deg` (within `bearing_tol_deg`)
-    are eligible. For directed graphs the bearing comparison is directional
-    (a counter at bearing 90° won't snap to an edge pointing at 270°),
-    which correctly assigns the two counters of a two-way road to the two
-    directional edges.
-
-    Uses `d['geometry']` from every edge — guaranteed by
-    `consolidate_intersections`. Edges without a `geometry` attribute
-    (e.g. raw OSMnx graphs with `simplify=True`) are silently skipped;
-    consolidate first or call `osmnx.graph_to_gdfs(..., fill_edge_geometry=True)`.
-
-    Args:
-        counters: GeoDataFrame of point geometries with a `bearing_column`
-            (degrees, OSM/north-clockwise convention). Same CRS as the
-            graph node coordinates.
-        graph: routable nx graph. Edge attributes must include `geometry`
-            (LineString) and whatever `eligible_edges` reads.
-        max_distance: max cartesian distance for candidate edges (CRS
-            units). Pass a scalar for one global radius or a `pd.Series`
-            aligned to `counters.index` for per-counter radii (e.g. wider
-            for highway counters which sit further from the carriageway).
-        bearing_tol_deg: max angular difference between counter bearing
-            and local edge bearing at the snap point.
-        bearing_column: counter column holding the directional bearing
-            (default `'bearing_deg'`).
-        eligible_edges: optional `(counter_row, candidate_edges_gdf) -> subset`
-            callback. Use to restrict matches by class — typically a
-            highway counter only matches highway edges, a local counter
-            only matches local edges. Forwarded to
-            [[geo_mapping.map_points_to_filtered_lines]].
-        bidirectional: how to compare bearings. `True` collapses opposite
-            bearings (counter at 90° matches edges at 90° AND 270°) —
-            correct for undirected graphs where one edge represents both
-            directions of a road. `False` is directional — correct for
-            directed graphs (the default `nx.MultiDiGraph`). `None`
-            auto-detects from `graph.is_directed()`.
-
-    Returns:
-        DataFrame indexed like `counters` with columns:
-          - `u`, `v`, `k`: matched edge ID (or `pd.NA` if no acceptable
-            match within radius);
-          - `snap_dist`: cartesian distance counter → edge (or `NaN`);
-          - `dist_along`: along-edge distance from edge start to nearest
-            point on edge (or `NaN`).
-
-    Unmatched counters get all-NA rows — drop with `result.dropna(subset=['u'])`.
-    """
-    from aperta import geo_processing  # not at the top: it needs the package, which needs us
-
-    if bidirectional is None:
-        bidirectional = not graph.is_directed()
-    if bearing_column not in counters.columns:
-        raise ValueError(
-            f"`counters` is missing required column `{bearing_column!r}` "
-            f"(have: {list(counters.columns)})"
-        )
-
-    # Build edges GDF from graph. Drop edges without geometry — they can't
-    # be snapped to anyway, and the caller is responsible for consolidating
-    # / filling geometry beforehand.
-    edge_records = []
-    for u, v, k, d in graph.edges(keys=True, data=True):
-        geom = d.get("geometry")
-        if geom is None:
-            continue
-        rec = dict(d)
-        rec["u"], rec["v"], rec["k"] = u, v, k
-        rec["geometry"] = geom
-        edge_records.append(rec)
-    if not edge_records:
-        raise ValueError(
-            "No edges have a `geometry` attribute. Consolidate the graph "
-            "via `network_processing.consolidate_intersections` first, or "
-            "use `osmnx.graph_to_gdfs(..., fill_edge_geometry=True)`."
-        )
-    edges_gdf = gpd.GeoDataFrame(edge_records, geometry="geometry", crs=counters.crs)
-    # Linear integer index so `map_points_to_filtered_lines`'s `line_id`
-    # outputs lift back to (u, v, k) via a single .iloc lookup.
-    edges_gdf = edges_gdf.reset_index(drop=True)
-
-    def _accept(counter_row, edge_row, ctx) -> bool:
-        edge_bearing = geo_processing.line_segment_bearing_at(edge_row.geometry, ctx["dist_along"])
-        if np.isnan(edge_bearing):
-            return False
-        diff = geo_processing.angular_diff_deg(
-            counter_row[bearing_column], edge_bearing, undirected=bidirectional
-        )
-        return float(diff) <= bearing_tol_deg
-
-    matches = geo_mapping.map_points_to_filtered_lines(
-        counters,
-        edges_gdf,
-        max_distance=max_distance,
-        eligible_lines=eligible_edges,
-        accept=_accept,
-    )
-
-    # Lift `line_id` (positional row in edges_gdf) back to (u, v, k).
-    out = pd.DataFrame(index=counters.index)
-    matched = matches["line_id"].notna()
-    out["u"] = pd.NA
-    out["v"] = pd.NA
-    out["k"] = pd.NA
-    if matched.any():
-        idxs = matches.loc[matched, "line_id"].astype(int).to_numpy()
-        out.loc[matched, "u"] = edges_gdf.iloc[idxs]["u"].to_numpy()
-        out.loc[matched, "v"] = edges_gdf.iloc[idxs]["v"].to_numpy()
-        out.loc[matched, "k"] = edges_gdf.iloc[idxs]["k"].to_numpy()
-    out["snap_dist"] = matches["distance"]
-    out["dist_along"] = matches["dist_along"]
-    n_match = int(matched.sum())
-    logging.info(
-        f"snap_counters_to_edges: {n_match:,} of {len(counters):,} counters "
-        f"matched ({n_match / max(len(counters), 1) * 100:.1f}%); "
-        f"bidirectional={bidirectional}, tol={bearing_tol_deg}°."
-    )
-    return out
 
 
 def evaluate_against_counters(
@@ -1241,8 +1215,9 @@ def evaluate_against_counters(
             output of `traffic_flows.nested_node_sample` + betweenness +
             AADT scaling).
         counters: DataFrame with `u`, `v`, `k` columns (from
-            `snap_counters_to_edges`) and an observed-AADT column. Rows
-            with NA in `u`/`v`/`k` are dropped (unmatched counters).
+            `snap_counters_to_edges`, with its `key` renamed to `k`) and an
+            observed-AADT column. Rows with NA in `u`/`v`/`k` are dropped
+            (unmatched counters).
         observed_column: name of the observed-AADT column (default
             `'traffic_cars'`, matching the Swiss counter schema).
 

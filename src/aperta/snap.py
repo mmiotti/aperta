@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import KDTree
 
-from aperta._checks import _check_same_crs, _places
+from aperta._checks import _as_limit, _places_near
 from aperta.errors import DataError
 from aperta.network import Network
 
@@ -43,15 +43,13 @@ def to_nodes(
         same one each time for the same network and `eligible`.
 
     Raises:
-        DataError: on points in degrees or in another coordinate system than the network, on ids
-            that are repeated or missing, on a point without a geometry, on a `max_distance` below
-            0, and on an `eligible` that is not one boolean per node or leaves no node.
+        DataError: on a network or points in degrees, on points in another coordinate system than
+            the network, on ids that are repeated or missing, on a point without a geometry, on a
+            `max_distance` that is not a number from 0 up, and on an `eligible` that is not one
+            boolean per node or leaves no node.
     """
-    ids, xy = _places(points, "points")
-    _check_same_crs(points.crs, "`points`", net.crs, "the network")
-    limit = np.inf if max_distance is None else max_distance
-    if not limit >= 0:
-        raise DataError(f"`max_distance` must be a distance from 0 up, not {max_distance!r}.")
+    ids, xy = _places_near(net.crs, points, "points")
+    limit = _as_limit(max_distance, "max_distance")
     if eligible is None:
         eligible = net._eligible
     net._check_order(eligible, "eligible", "nodes")

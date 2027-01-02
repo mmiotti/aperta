@@ -24,7 +24,9 @@ changes may occur in 0.x releases.
   line turned around for the second. `Network.to_networkx` gives a directed graph back, in the form
   that OSMnx reads.
 - The edge column `geometry` holds the lines of the edges. `Network.to_gdfs` returns the nodes and
-  the edges as GeoDataFrames, with a straight line for an edge that has none.
+  the edges as GeoDataFrames, with a straight line for an edge that has none. A line that leads from
+  `v` to `u` raises, such as those of an undirected graph after `to_directed()`: bearings and
+  distances along the edge would be those of the other direction.
 - `Network.save` and `Network.load`: a network as a directory of files (NumPy, JSON, and WKB for the
   lines), without pickle. It loads much faster than a GraphML file: 5 million edges with their
   lines and 140 columns take about 4 seconds. The loaded network has the order and the fingerprint
@@ -35,7 +37,7 @@ changes may occur in 0.x releases.
   table that `routing.route` takes as `snap=` and `costs.door_to_door` as `access=`. With
   `max_distance`, a place too far from the network has no node. `eligible=` chooses from other
   nodes, such as those that can still be reached when edges are closed. Places in another
-  coordinate system than the network raise.
+  coordinate system than the network raise, and so does a network in degrees.
 - `prep.nodes_to_edges` (module `prep`): node columns as values of the edges, such as the mean of
   the two end nodes, so that a feature of the nodes can enter the travel time of the edges. Along a
   route, those means count each node on the way once.
@@ -109,6 +111,23 @@ changes may occur in 0.x releases.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
   `ap.RouteSet`, `ap.FitResult`, the modules `ap.network`, `ap.snap`, `ap.prep`, `ap.od`,
   `ap.routing`, `ap.costs`, `ap.calibration` and `ap.flows`, and the exceptions in `ap.errors`.
+
+### Changed
+- `calibration.snap_counters_to_edges` works on a `Network`, which is its first argument:
+  `snap_counters_to_edges(net, counters)`.
+  - The result has the edge as `u`, `v` and `key`, its `distance` and the `distance_along` its line
+    (before: `k`, `snap_dist` and `dist_along`). `net.edge_pos` takes it without the rows that have
+    no edge. `evaluate_against_counters` still reads `k`, so rename `key` for it.
+  - An edge without a line counts as a straight one; before, it was left out.
+  - `bidirectional` is False by default, as every edge of a `Network` has a direction.
+  - `max_distance=None` sets no limit, and a Series of distances is matched by the ids of the
+    counters.
+  - Counters or a network in degrees raise, and so do counters in another coordinate system than the
+    network.
+
+### Removed
+- `geo_processing.line_segment_bearing_at` and `geo_processing.angular_diff_deg`, which only
+  `snap_counters_to_edges` used.
 
 ## [0.4.5a0] — 2026-12-23
 

@@ -8,9 +8,9 @@ Five broad concerns:
    from `geo_mapping`, which is specifically about mapping data between
    geo units.
 
-2. **Geometry math** — `line_bearings_deg`, `line_segment_bearing_at`,
-   `angular_diff_deg`, `simplify_geometry`. Operations whose inputs and
-   outputs are geometries (or geometry-derived numerics like bearings).
+2. **Geometry math** — `line_bearings_deg`, `simplify_geometry`.
+   Operations whose inputs and outputs are geometries (or geometry-derived
+   numerics like bearings).
 
 3. **Raster sampling** — `sample_raster_at_points` reads values from a
    raster file at given point coordinates (used for elevation lookups).
@@ -107,47 +107,6 @@ def line_bearings_deg(geoms: gpd.GeoSeries) -> pd.Series:
         return _bearing_at(segs, segs[:, 2].sum() / 2)
 
     return pd.Series([_bearing(g) for g in geoms], index=geoms.index, dtype="float64")
-
-
-def line_segment_bearing_at(line, dist_along: float) -> float:
-    """Compass bearing of the polyline segment containing an arbitrary `dist_along`.
-
-    Same convention as `line_bearings_deg` but at any arclength position, not
-    just the midpoint. Useful after snapping a point to a line, when you want
-    the line's *local* direction at the snap point (e.g. to compare a traffic
-    counter's bearing against the local edge bearing).
-
-    `dist_along` is in the line's CRS units (meters in LV95). Clamped to
-    `[0, line.length]`. MultiLineString parts are treated as concatenated
-    end-to-end. Empty / degenerate inputs return `NaN`.
-    """
-    segs = _line_segments(line)
-    if segs is None:
-        return float("nan")
-    return _bearing_at(segs, dist_along)
-
-
-def angular_diff_deg(a, b, undirected: bool = False):
-    """Smallest unsigned difference (in degrees) between two compass bearings.
-
-    Default (`undirected=False`): treats inputs as directions of travel —
-    returns the circular distance in `[0, 180]`. E.g. `angular_diff_deg(45, 350)`
-    is `55`, not `305`; opposing directions (90° vs 270°) give `180`.
-
-    `undirected=True`: treats inputs as orientations of an undirected line —
-    additionally folds across 180°, so A→B and B→A are equivalent. Returns
-    `[0, 90]`. Use this when matching e.g. a directed traffic counter to an
-    undirected road segment that carries traffic both ways: a counter bearing
-    `90°` aligns with edges at *both* `90°` and `270°`.
-
-    Accepts scalars or aligned numpy/pandas arrays; return type follows
-    `np.minimum` (scalar in → scalar-like out).
-    """
-    d = np.abs(np.asarray(a) - np.asarray(b)) % 360.0
-    diff = np.minimum(d, 360.0 - d)
-    if undirected:
-        diff = np.minimum(diff, 180.0 - diff)
-    return diff
 
 
 def sum_within_radius(

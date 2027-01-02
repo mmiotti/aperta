@@ -291,6 +291,43 @@ class LineTests(unittest.TestCase):
         self.assertEqual(found[2, 1, 0], [(97, 2), (50, 9), (4, -1)])
         self.assertEqual(found[1, 2, 0], [(4, -1), (50, 9), (97, 2)])
 
+    def test_line_from_v_to_u_of_a_directed_edge_raises(self):
+        # `to_directed` gives both directions of a street the one line it has, so of the six
+        # streets the two that are drawn lead backward once each
+        graph = town_graph(nx.MultiGraph).to_directed()
+        with self.assertRaisesRegex(ap.errors.DataError, "2 edges lead from `v` to `u`") as raised:
+            ap.Network.from_networkx(graph)
+        for edge in ("2:1:1", "3:2:0"):
+            self.assertIn(edge, str(raised.exception))
+
+        # The same for lines in an array, for a network that is new and for one that is there
+        nodes, edges = ([1, 2], [0, 100], [0, 0]), {"u": [1, 2], "v": [2, 1], "key": [0, 0]}
+        plain = ap.Network.from_arrays(*nodes, **edges)
+        there, back = LineString([(0, 0), (50, 30), (100, 0)]), LineString([(100, 0), (0, 0)])
+        for passed, edge in (([there, there], "2:1:0"), ([back, None], "1:2:0")):
+            with self.subTest(edge):
+                with self.assertRaisesRegex(ap.errors.DataError, f"1 edges lead .*{edge}"):
+                    plain.with_edge_columns(pd.DataFrame({**edges, "geometry": passed}))
+                with self.assertRaisesRegex(ap.errors.DataError, f"1 edges lead .*{edge}"):
+                    ap.Network.from_arrays(*nodes, **edges, edge_columns={"geometry": passed})
+
+    def test_line_of_a_directed_edge_that_ends_beside_its_nodes_is_kept(self):
+        # As after moving nodes: it still leads from about 1 to about 2
+        points = [(4, -1), (50, 9), (97, 2)]
+        # Both ends are nearer to node 1, and the second more so: they do not say where it leads
+        at_one_node = [(4, 30), (4.5, 0)]
+        graph = nx.MultiDiGraph()
+        graph.add_nodes_from([(1, {"x": 0, "y": 0}), (2, {"x": 100, "y": 0})])
+        for kept in (points, at_one_node):
+            with self.subTest(kept):
+                graph.add_edge(1, 2, key=0, geometry=LineString(kept))
+                self.assertEqual(lines(ap.Network.from_networkx(graph)), {(1, 2, 0): kept})
+
+        # Turned around, the first one is refused: each end is nearer to the other node
+        graph.add_edge(1, 2, key=0, geometry=LineString(points[::-1]))
+        with self.assertRaisesRegex(ap.errors.DataError, "1 edges lead from `v` to `u`"):
+            ap.Network.from_networkx(graph)
+
     def test_lines_are_passed_like_any_other_column(self):
         u, v, key = zip(*STREETS)
         x, y = zip(*NODES.values())
@@ -298,6 +335,7 @@ class LineTests(unittest.TestCase):
         plain = ap.Network.from_arrays(list(NODES), x, y, u, v, key)
         table = pd.DataFrame({"u": u, "v": v, "key": key, "geometry": in_order})
         by_position = plain.with_edge_columns(table).to_gdfs()[1].geometry
+        straight = plain.to_gdfs()[1].geometry
         for name, net in {
             "from_arrays": ap.Network.from_arrays(
                 list(NODES), x, y, u, v, key, edge_columns={"geometry": in_order}
@@ -308,9 +346,7 @@ class LineTests(unittest.TestCase):
             "NaN for a gap": plain.with_edge_columns(
                 table.assign(geometry=[np.nan if line is None else line for line in in_order])
             ),
-            "replaced": plain.with_edge_columns(
-                geometry=[LineString([(7, 7), (8, 8)])] * 7
-            ).with_edge_columns(table),
+            "replaced": plain.with_edge_columns(geometry=straight).with_edge_columns(table),
         }.items():
             with self.subTest(name):
                 self.assertEqual(lines(net), self.ONE_WAY)
@@ -468,6 +504,7 @@ class OsmnxTests(unittest.TestCase):
         cls.undirected = osmnx.convert.to_undirected(cls.projected)
         cls.consolidated = osmnx.consolidate_intersections(cls.projected, tolerance=5)
         cls.graph_to_gdfs = staticmethod(osmnx.graph_to_gdfs)
+        cls.project_graph = staticmethod(osmnx.project_graph)
 
     def test_graph_loads_in_one_call(self):
         merged = self.graph.edges[1, 4, 0]
@@ -508,6 +545,12 @@ class OsmnxTests(unittest.TestCase):
         both_ways = lines(ap.Network.from_networkx(self.undirected))
         self.assertEqual(both_ways.pop((5, 4, 0)), directed[4, 5, 0][::-1])  # the one-way street
         self.assertEqual(both_ways, directed)
+
+    def test_undirected_graph_that_projecting_it_made_directed_raises(self):
+        graph = self.project_graph(self.undirected, to_crs="EPSG:2056")
+        self.assertTrue(graph.is_directed())
+        with self.assertRaisesRegex(ap.errors.DataError, "from `v` to `u`"):
+            ap.Network.from_networkx(graph)
 
     def test_osmnx_reads_the_exported_graph(self):
         net = ap.Network.from_networkx(self.projected)

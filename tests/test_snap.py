@@ -87,6 +87,8 @@ class ToNodesTests(unittest.TestCase):
             ("no node", {"eligible": [False] * 5}, "no node"),
             ("below 0", {"max_distance": -1}, "`max_distance`"),
             ("no number", {"max_distance": np.nan}, "`max_distance`"),
+            ("text", {"max_distance": "5"}, "`max_distance`"),
+            ("a boolean", {"max_distance": True}, "`max_distance`"),
             # Further layers that do not fit: `test_od`, with the same check
             ("a table", {"points": nodes[["signal"]]}, "GeoDataFrame or a GeoSeries"),
         ]:
@@ -104,6 +106,13 @@ class ToNodesTests(unittest.TestCase):
                 to_nodes(in_bern, points)
         with self.assertRaisesRegex(DataError, "EPSG:2056 and the network in no CRS"):
             to_nodes(toy_network(), layer({"p": (0, 0)}))
+
+    def test_a_network_in_degrees_is_named_as_the_cause(self):
+        # Also where the points are in degrees: projecting them would not help
+        net = ap.Network.from_arrays([1], [7.4], [46.9], [], [], crs="EPSG:4326")
+        for crs in ("EPSG:2056", "EPSG:4326"):
+            with self.subTest(crs), self.assertRaisesRegex(DataError, "^The network .* in degrees"):
+                to_nodes(net, layer({"p": (7.4, 46.9)}, crs=crs))
 
 
 class RoutingWithASnapTests(unittest.TestCase):

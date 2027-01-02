@@ -1,5 +1,5 @@
 """Tests for `aperta.calibration` — `calibrate_edge_weights`,
-`apply_edge_durations`, `snap_counters_to_edges`, `evaluate_against_counters`.
+`apply_edge_durations`, `evaluate_against_counters`.
 
 Synthetic-graph recovery tests for calibrate_edge_weights: build a graph
 with a known per-feature coefficient, generate ground truth from the
@@ -11,17 +11,14 @@ Run with:
 
 import unittest
 
-import geopandas as gpd
 import networkx as nx
 import numpy as np
 import pandas as pd
-from shapely.geometry import LineString, Point
 
 from aperta.calibration import (
     apply_edge_durations,
     calibrate_edge_weights,
     evaluate_against_counters,
-    snap_counters_to_edges,
 )
 
 _KMH_TO_MS = 1.0 / 3.6
@@ -475,75 +472,6 @@ class ApplyEdgeDurationsTestCase(unittest.TestCase):
         for *_, data in self.g.edges(keys=True, data=True):
             min_dur_allowed = data["length"] / (120.0 / 3.6)
             self.assertGreaterEqual(float(data["d"]), min_dur_allowed - 1e-9)
-
-
-class SnapCountersToEdgesTestCase(unittest.TestCase):
-    """`snap_counters_to_edges` snaps directional counters to the right edge
-    using a bearing-aware nearest-line match."""
-
-    def _directed_two_way_graph(self) -> nx.MultiDiGraph:
-        """A single 100 m east-west road, two directed edges
-        (one east-bound, one west-bound) carrying opposite-direction
-        traffic. Mirrors the OSMnx pattern for two-way roads."""
-        g = nx.MultiDiGraph(crs="EPSG:2056")
-        g.add_node(1, x=0.0, y=0.0)
-        g.add_node(2, x=100.0, y=0.0)
-        line = LineString([(0.0, 0.0), (100.0, 0.0)])
-        g.add_edge(1, 2, key=0, geometry=line, length=100.0)
-        g.add_edge(2, 1, key=0, geometry=LineString(list(line.coords)[::-1]), length=100.0)
-        return g
-
-    def test_directional_counter_picks_correct_edge(self):
-        """East-bound counter (bearing 90°) snaps to (1,2); west-bound
-        counter (bearing 270°) snaps to (2,1)."""
-        g = self._directed_two_way_graph()
-        counters = gpd.GeoDataFrame(
-            {"bearing_deg": [90.0, 270.0]},
-            geometry=[Point(50.0, 1.0), Point(50.0, -1.0)],
-            crs="EPSG:2056",
-        )
-        result = snap_counters_to_edges(counters, g, max_distance=10.0, bearing_tol_deg=20.0)
-        self.assertEqual((result.loc[0, "u"], result.loc[0, "v"]), (1, 2))
-        self.assertEqual((result.loc[1, "u"], result.loc[1, "v"]), (2, 1))
-
-    def test_bearing_out_of_tolerance_no_match(self):
-        """A counter pointing north (90° off from the east-west road)
-        gets no match even though the road is well within search radius."""
-        g = self._directed_two_way_graph()
-        counters = gpd.GeoDataFrame(
-            {"bearing_deg": [0.0]},  # north
-            geometry=[Point(50.0, 1.0)],
-            crs="EPSG:2056",
-        )
-        result = snap_counters_to_edges(counters, g, max_distance=10.0, bearing_tol_deg=20.0)
-        self.assertTrue(pd.isna(result.loc[0, "u"]))
-
-    def test_eligible_edges_filter(self):
-        """Highway counter restricted to highway edges via callback."""
-        g = self._directed_two_way_graph()
-        # Tag (1,2) as motorway, (2,1) as residential — same geometry but
-        # different class. Counter restricted to motorway should pick (1,2).
-        g[1][2][0]["highway"] = "motorway"
-        g[2][1][0]["highway"] = "residential"
-        counters = gpd.GeoDataFrame(
-            {"bearing_deg": [90.0]},
-            geometry=[Point(50.0, 0.5)],
-            crs="EPSG:2056",
-        )
-
-        def only_motorway(_counter, cands):
-            return cands[cands["highway"] == "motorway"]
-
-        result = snap_counters_to_edges(
-            counters, g, max_distance=10.0, eligible_edges=only_motorway
-        )
-        self.assertEqual((result.loc[0, "u"], result.loc[0, "v"]), (1, 2))
-
-    def test_missing_bearing_column_raises(self):
-        g = self._directed_two_way_graph()
-        counters = gpd.GeoDataFrame(geometry=[Point(50.0, 0.0)], crs="EPSG:2056")
-        with self.assertRaises(ValueError):
-            snap_counters_to_edges(counters, g)
 
 
 class EvaluateAgainstCountersTestCase(unittest.TestCase):

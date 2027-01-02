@@ -137,9 +137,17 @@ class Network:
             DataError: on ids that are missing, repeated, of mixed types or unknown, on keys
                 that are missing, on coordinates that are missing or infinite, on arrays of
                 unequal length, on reserved column names, on columns of other values, on
-                booleans with missing values, on integers above 2**53 with missing values, and
-                on lines that carry another CRS than `crs` (a GeoSeries, a geometry column).
+                booleans with missing values, on integers above 2**53 with missing values, on
+                lines that carry another CRS than `crs` (a GeoSeries, a geometry column), and on
+                lines that lead from `v` to `u`: each end is nearer to the other node.
         """
+        net = cls._from_arrays(node_id, x, y, u, v, key, crs, node_columns, edge_columns)
+        net._check_lines()
+        return net
+
+    @classmethod
+    def _from_arrays(cls, node_id, x, y, u, v, key, crs, node_columns, edge_columns) -> "Network":
+        """`from_arrays` without the check of where the lines lead."""
         nodes = _node_index(node_id)
         tail, head = _positions(nodes, u, "node"), _positions(nodes, v, "node")
         n, m = len(nodes), len(tail)
@@ -222,8 +230,9 @@ class Network:
 
                 Pass an undirected graph as it is, and make it undirected last.
                 `graph.to_directed()` gives one direction of each street a line that leads
-                backward, and `osmnx.project_graph` turns an undirected graph into a directed
-                one with each street in one direction only.
+                backward, which raises. `osmnx.project_graph` turns an undirected graph into a
+                directed one with each street in one direction only, which raises only where a
+                line leads backward.
 
         Raises:
             DataError: as `from_arrays`.
@@ -247,7 +256,7 @@ class Network:
             )
         # No list of the edges: on a national network it would hold about 1 GB to the end
         u, v, key, attributes = tuple(zip(*edges)) or ((), (), (), ())
-        net = cls.from_arrays(
+        net = cls._from_arrays(
             list(graph),
             x,
             y,
@@ -258,7 +267,9 @@ class Network:
             node_columns=nodes,
             edge_columns=_attribute_columns(attributes),
         )
-        if not graph.is_directed():
+        if graph.is_directed():
+            net._check_lines()
+        else:
             other_way = net._edge_index.get_indexer(net._edge_index.swaplevel(0, 1))
             net._reverse_of = np.where(net._tail == net._head, -1, other_way)
             if "geometry" in net._edge_columns:
@@ -471,6 +482,8 @@ class Network:
                 `edges`, per column. That is not the order the edges were passed to
                 `from_arrays`, which cannot be checked: values in another order belong in
                 a table with ids.
+
+        The column `geometry` holds lines, as in `from_arrays`.
         """
         added: dict[str, Any] = {}
         if table is not None:
@@ -486,6 +499,8 @@ class Network:
         added |= _own_columns(columns, np.arange(len(self._key)), "edges", self._crs)
         new = copy.copy(self)  # shares the arrays, and the id lookups built so far
         new._edge_columns = {**self._edge_columns, **added}
+        if "geometry" in added:
+            new._check_lines()
         return new
 
     def prune(self) -> "Network":
@@ -567,10 +582,28 @@ class Network:
             )
         return weight
 
-    def _leads_back(self, edges: np.ndarray) -> np.ndarray:
+    def _check_lines(self) -> None:
+        """Raises if the line of an edge leads from `v` to `u`."""
+        if "geometry" not in self._edge_columns:
+            return
+        # By each end: the two distances together would refuse a line beside one of its nodes
+        # whose second end happens to be the nearer one
+        backward = self._leads_back(np.arange(len(self._key)), each_end=True)
+        if backward.any():
+            raise DataError(
+                f"The lines of {backward.sum()} edges lead from `v` to `u`, e.g. "
+                f"{list(self._edge_id_index[backward][:3])}. Each direction of a street needs its "
+                "own line, from `u` to `v`. If a graph was undirected before, pass it undirected."
+            )
+
+    def _leads_back(self, edges: np.ndarray, each_end: bool = False) -> np.ndarray:
         """Whether the line of each of these edges (positions) leads from `v` to `u`, by the
         distances of its ends from the two nodes. False where they do not tell (a closed line, or
-        two nodes at one place) and for an edge without a line."""
+        two nodes at one place) and for an edge without a line.
+
+        The two distances are taken together, which gives an answer for nearly every line. With
+        `each_end`, each end alone has to be nearer to the other node, so that a line with both
+        ends near one node counts as not told."""
         # On coordinates: a point object for each end of each line takes several GB on a
         # national network
         lines = self._edge_columns["geometry"][edges]
@@ -581,10 +614,13 @@ class Network:
         start, end = xy[last - count[drawn] + 1], xy[last]
         tail, head = self._tail[edges[drawn]], self._head[edges[drawn]]
         u, v = (np.column_stack([self._x[nodes], self._y[nodes]]) for nodes in (tail, head))
-        ahead = np.hypot(*(start - u).T) + np.hypot(*(end - v).T)
-        back = np.hypot(*(start - v).T) + np.hypot(*(end - u).T)
+        start_u, end_v = np.hypot(*(start - u).T), np.hypot(*(end - v).T)
+        start_v, end_u = np.hypot(*(start - v).T), np.hypot(*(end - u).T)
         leads_back = np.zeros(len(edges), dtype=bool)
-        leads_back[drawn] = back < ahead
+        if each_end:
+            leads_back[drawn] = (start_v < start_u) & (end_u < end_v)
+        else:
+            leads_back[drawn] = start_v + end_u < start_u + end_v
         return leads_back
 
     def _rows_in_order(self, pos: np.ndarray, what: str) -> np.ndarray:
