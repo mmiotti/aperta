@@ -131,6 +131,46 @@ def town_trips(net, n_places, rng):
     return nodes, pd.DataFrame({**ends, "weight": rng.integers(1, 9, 2000) * 1.0})
 
 
+# What the legs of `town_legs` are made with, by term
+TRUTH = {
+    "time": 1.3,
+    "stress": 0.5,
+    "signal": 4.0,
+    "orig_snap_distance": 0.8,
+    "dest_snap_distance": 0.3,
+}
+
+
+def town_legs(seed):
+    """A random town, and 600 legs between points near the nodes that are not cut off by closed
+    streets: the coordinates of their ends, the node of each and the meters to it, and how long
+    they take under `TRUTH`, with noise of 30 s and without (`exact`)."""
+    rng = np.random.default_rng(seed)
+    net = random_town(rng)
+    net = net.with_edge_columns(**ap.prep.nodes_to_edges(net, ["signal"], how="mean"))
+    open_nodes = ap.network.eligible_nodes(net, edge_weight="time")
+    legs = pd.DataFrame(index=np.arange(700, 1300))
+    for end in ("orig", "dest"):
+        at = net.nodes[open_nodes].sample(len(legs), replace=True, random_state=rng)
+        legs[f"{end}_x"] = at.geometry.x.to_numpy() + rng.uniform(-30, 30, len(legs))
+        legs[f"{end}_y"] = at.geometry.y.to_numpy() + rng.uniform(-30, 30, len(legs))
+        points = gpd.GeoSeries.from_xy(legs[f"{end}_x"], legs[f"{end}_y"], crs=net.crs)
+        snap = ap.snap.to_nodes(net, points, eligible=open_nodes)
+        legs[f"{end}_node"], legs[f"{end}_snap_distance"] = snap["node_id"], snap["distance"]
+    time = (TRUTH["time"] + TRUTH["stress"] * net.edges["stress"]) * net.edges["time"]
+    legs["exact"] = leg_times(net, time + TRUTH["signal"] * net.edges["signal"], legs, TRUTH)
+    legs["time_measured"] = (legs["exact"] + rng.normal(0, 30, len(legs))).clip(1)
+    return net, legs
+
+
+def leg_times(net, edge_time, legs, coefs):
+    """The time of each leg on its fastest way, by SciPy, and what `coefs` adds at its two ends."""
+    orig, dest = (net.node_pos(legs[f"{end}_node"]) for end in ("orig", "dest"))
+    on_net = scipy_costs(net.with_edge_columns(time=edge_time), orig)[np.arange(len(legs)), dest]
+    ends = [coefs[name] * legs[name] for name in ("orig_snap_distance", "dest_snap_distance")]
+    return on_net + sum(ends)
+
+
 def scipy_costs(net, origins):
     """Cost from each origin to every node by SciPy. It adds up the weights of parallel edges,
     so it gets the fastest of them only."""

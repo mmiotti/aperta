@@ -36,11 +36,11 @@ def to_nodes(
             `nodes["eligible"] & ~nodes["is_motorway"]`.
 
     Returns:
-        A table with the columns `node_id` and `distance`, with one row per point, in their order
-        and indexed by their ids. Both are missing for a point without a node. Integer node ids
-        have a type that can be missing, such as `Int64`. Of several nodes at the same distance,
-        such as two at one place, it is any one, but the same one each time for the same network
-        and `eligible`.
+        A table with the columns `node_id` and `distance`, in the units of the coordinate system,
+        with one row per point, in their order and indexed by their ids. Both are missing for a
+        point without a node. Integer node ids have a type that can be missing, such as `Int64`.
+        Of several nodes at the same distance, such as two at one place, it is any one, but the
+        same one each time for the same network and `eligible`.
 
     Raises:
         DataError: on points in degrees or in another coordinate system than the network, on ids

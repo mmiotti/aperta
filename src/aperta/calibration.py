@@ -2,7 +2,8 @@
 Calibration: models fitted to observations, such as travel times to those of observed trips.
 
 A `FitResult` holds a fitted model as the table of its coefficients. It can be written to a file,
-read back and applied to any `Network` that has the columns of the model.
+read back and applied to any `Network` that has the columns of the model. `edge_weights` fits the
+times on the edges of a `Network`.
 
 The other functions work on a `networkx.Graph`.
 
@@ -44,8 +45,9 @@ via `network_processing.get_nested_edge_betweenness`). Then include it in
 """
 
 import logging
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, NamedTuple
 
 import geopandas as gpd
 import networkx as nx
@@ -53,9 +55,10 @@ import numpy as np
 import pandas as pd
 
 from aperta import data_processing, geo_mapping, network_snap, routing
-from aperta._checks import _as_numbers, _check_columns
+from aperta._checks import _as_numbers, _as_weights, _check_columns, _check_count
 from aperta.errors import DataError
 from aperta.network import Network
+from aperta.routing import RouteFeature, one_to_one
 
 # Used to convert km/h → m/s.
 _KMH_TO_MS = 1.0 / 3.6
@@ -86,6 +89,10 @@ class FitResult:
     - `endpoint`: seconds per meter between an end of a trip and its node. Not part of an edge.
     - `setting`: `min_speed_kph` and `max_speed_kph`, the limits of the speed on an edge.
 
+    Attributes:
+        diagnostics: How the fit came about, a table that the function that made the fit describes.
+            None for a model that was built from its coefficients.
+
     Example:
         Two calibrated profiles in one file, and one of them applied to another network::
 
@@ -99,9 +106,10 @@ class FitResult:
             net = net.with_edge_columns(t_peak=fit.apply(net))
     """
 
-    def __init__(self, coefficients: pd.DataFrame):
+    def __init__(self, coefficients: pd.DataFrame, diagnostics: pd.DataFrame | None = None):
         """Internal: takes over a table in the form in which `from_coefficients` leaves it."""
         self._coefficients = coefficients
+        self.diagnostics = diagnostics
 
     @classmethod
     def from_coefficients(cls, table: pd.DataFrame) -> "FitResult":
@@ -164,19 +172,17 @@ class FitResult:
         """
         coefs = self._edge_coefficients()
         ((baseline, alpha),) = coefs["baseline"].items()
+        multipliers, additives = coefs["multiplier"], coefs["additive"]
+        coef_of_term = [alpha, *multipliers.values(), *additives.values()]
         base = net._edge_weight(baseline, baseline)
-        closed = np.isinf(base)
-        base[closed] = 0
-        factor = np.full(len(base), alpha)
-        for term, coef in coefs["multiplier"].items():
-            factor += coef * _edge_feature(net, term)
-        time = base * factor
-        for term, coef in coefs["additive"].items():
-            time += coef * _edge_feature(net, term)
+        time = np.zeros(len(base))
+        terms = _edge_terms(net, base, multipliers, additives)
+        for coef, values in zip(coef_of_term, terms, strict=True):
+            time += coef * values
         length = _edge_feature(net, "length")
         speed = {name: kph * _KMH_TO_MS for name, kph in coefs["setting"].items()}
         time = np.clip(time, length / speed["max_speed_kph"], length / speed["min_speed_kph"])
-        time[closed] = np.inf
+        time[np.isinf(base)] = np.inf
         return pd.Series(time)
 
     def _edge_coefficients(self) -> dict[str, dict[str, float]]:
@@ -211,6 +217,265 @@ class FitResult:
                 f"first above 0 and not above the second. This one has {speeds}."
             )
         return coefs
+
+
+def edge_weights(
+    net: Network,
+    legs: pd.DataFrame,
+    *,
+    baseline: str,
+    multiplier_features: Iterable[str] = (),
+    additive_features: Iterable[str] = (),
+    snap_distance: bool = True,
+    leg_weight: str | None = None,
+    start: Mapping[str, float] | None = None,
+    min_speed_kph: float = 1.0,
+    max_speed_kph: float = 120.0,
+    iterations: int = 3,
+    r2_tolerance: float | None = 1e-4,
+    threads: int | None = None,
+) -> FitResult:
+    """Fits the time on each edge to the measured times of legs, such as the trips of a survey.
+
+    The model is that of `FitResult.apply`, and a coefficient for the way between each end of a leg
+    and its node::
+
+        time of an edge = baseline * (coef + sum of coef * multiplier) + sum of coef * additive
+        time of a leg   = sum over the edges of its route
+                          + coef * orig_snap_distance + coef * dest_snap_distance
+
+    There is no constant. The coefficients depend on the routes that the legs take, and the routes
+    on the coefficients, so the two are found in turns:
+
+    1. The legs are routed with the coefficients of `start`.
+    2. The coefficients are fitted by least squares, each leg on the route it has. The limits of
+       the speed are left out here: every edge counts with the time of the formula above.
+    3. The legs are routed with the fitted coefficients. The fit is scored by how well the times on
+       these new routes agree with the measured ones.
+    4. Steps 2 and 3 are repeated, each time from the routes of the last fit.
+
+    The fit with the best score is returned. That need not be the last one, as the routes can go
+    back and forth. Its score is what the model achieves in use: routing on `fit.apply(net)`, with
+    the two ends added, gives the times that were scored. So the score has the limits of the speed
+    in it, and the least squares have not: where the formula puts many edges beyond a limit, the
+    coefficients are not the best ones for the model, and a fit can score below the baseline.
+
+    Args:
+        net: The network. It needs `length` in meters, for the limits of the speed.
+        legs: One row per leg, with its nodes `orig_node` and `dest_node` and its `time_measured`
+            in seconds. With `snap_distance`, also the meters from its two ends to these nodes,
+            `orig_snap_distance` and `dest_snap_distance`. `snap.to_nodes` gives both, the
+            distances in the units of the coordinate system: convert them if it is not in meters.
+            All legs are used as they are, so leave out those that the model is not for, such as
+            legs with an end far from the network.
+        baseline: Edge column with the time before calibration, in seconds. `inf` closes an edge.
+        multiplier_features: Edge columns that make the baseline longer or shorter by a share, such
+            as the density around the edge.
+        additive_features: Edge columns that add seconds per unit, such as the number of traffic
+            lights. A value of the nodes becomes an edge column with `prep.nodes_to_edges`.
+        snap_distance: Whether to fit the seconds per meter at each end of a leg.
+        leg_weight: Column of `legs` with the weight of each, in the fit and in the scores: a
+            weight of 3 gives the coefficients and scores of three such legs. None: all count alike.
+        start: Coefficients for the first routes, by term. Others start at 0, and the baseline at 1.
+        min_speed_kph, max_speed_kph: The limits of the speed on an edge, in the routes and in the
+            scores. The least squares do not know them (step 2).
+        iterations: How many fits to make at most.
+        r2_tolerance: Stop when a fit raises the R² of the one before by less than this. None: make
+            all fits.
+        threads: As in `routing.route`.
+
+    Returns:
+        The model. Its p-values take the routes of the legs as given, though these depend on the
+        coefficients too. Its `diagnostics` have a row for each set of coefficients that the legs
+        were routed with: `baseline` (the baseline alone), `start`, `fit 1`, `fit 2` and so on. The
+        columns are how well the modeled times of the legs agree with the measured ones (`r2`,
+        `rmse` in seconds, and `bias`, the sum of the modeled over that of the measured ones), the
+        coefficient of each term, and whether the set is the one `returned`. Coefficients of `start`
+        that score better than every fit are not returned.
+
+    Raises:
+        DataError: On terms that are there twice or that `start` names and the model does not have;
+            on an edge column with the name of a column of the diagnostics (`r2`, `rmse`, `bias`,
+            `returned`); on a column that is missing; on a time, distance or weight that is
+            negative, missing or infinite; on a weight of 0; on a leg without a route; on no more
+            legs than coefficients; on coefficients that the legs do not determine, as of a term
+            that is 0 along all routes or a multiple of another; and on features and limits of the
+            speed as in `FitResult.apply`.
+
+    Example:
+        Legs whose ends are snapped first, in a coordinate system in meters::
+
+            for end, points in [("orig", origins), ("dest", destinations)]:
+                snap = ap.snap.to_nodes(net, points, max_distance=300)
+                legs[f"{end}_node"] = snap["node_id"]
+                legs[f"{end}_snap_distance"] = snap["distance"]
+            fit = ap.calibration.edge_weights(
+                net,
+                legs.dropna(subset=["orig_node", "dest_node"]),
+                baseline="t_free",
+                multiplier_features=["density"],
+                additive_features=["signal"],
+            )
+            net = net.with_edge_columns(t_car=fit.apply(net))
+    """
+    # Not at the top: most uses of aperta do not need it
+    from statsmodels.regression.linear_model import WLS
+
+    multipliers, additives = list(multiplier_features), list(additive_features)
+    on_edges = [baseline, *multipliers, *additives]
+    ends = ["orig_snap_distance", "dest_snap_distance"] if snap_distance else []
+    names = [*on_edges, *ends]
+    repeated = [name for name in names if names.count(name) > 1]
+    if repeated:
+        raise DataError(f"The model has terms more than once: `{'`, `'.join(repeated)}`.")
+    taken = [name for name in on_edges if name in (*_Scores._fields, "returned")]
+    if taken:
+        raise DataError(
+            f"An edge column of the model is named `{'`, `'.join(taken)}`, which is a column of "
+            "the diagnostics. Give it another name."
+        )
+    start = {baseline: 1.0, **(start or {})}
+    unknown = [name for name in start if name not in names]
+    if unknown:
+        raise DataError(
+            f"`start` has values for `{'`, `'.join(unknown)}`, and the terms of the model are "
+            f"`{'`, `'.join(names)}`."
+        )
+    _check_count(iterations, "iterations")
+
+    needed = ["orig_node", "dest_node", "time_measured", *ends]
+    _check_columns(legs, "legs", needed if leg_weight is None else [*needed, leg_weight])
+    if len(legs) <= len(names):
+        raise DataError(f"{len(legs)} legs are too few to fit {len(names)} coefficients.")
+    observed = _as_weights(legs["time_measured"], "time_measured", legs.index)
+    end_distances = {name: _as_weights(legs[name], name, legs.index) for name in ends}
+    weight = np.ones(len(legs))
+    if leg_weight is not None:
+        weight = _as_weights(legs[leg_weight], leg_weight, legs.index)
+        unused = weight == 0
+        if unused.any():
+            raise DataError(
+                f"`{leg_weight}` is 0 for {unused.sum()} legs, e.g. "
+                f"{list(legs.index[unused][:3])}. Leave them out: the p-values would count them "
+                "as observations."
+            )
+
+    # The legs are routed on a network that has each term of the model as the column of its name
+    base = net._edge_weight(baseline, baseline)
+    terms = _edge_terms(net, base, multipliers, additives)
+    net_of_terms = net.with_edge_columns(**dict(zip(on_edges, terms, strict=True)))
+
+    def route(edge_weight, coef: pd.Series) -> tuple[pd.DataFrame, _Scores]:
+        """The sum of each term along the fastest way of each leg, with the distances at its ends;
+        and how well the time on that way, with what `coef` adds at the ends, fits the observed."""
+        sums = one_to_one(
+            net_of_terms,
+            legs["orig_node"],
+            legs["dest_node"],
+            edge_weight=edge_weight,
+            features=[RouteFeature(name) for name in on_edges],
+            threads=threads,
+        )
+        time = sums.pop("time_net").to_numpy()
+        without = ~np.isfinite(time)
+        if without.any():
+            raise DataError(
+                f"{without.sum()} legs have no route, e.g. {list(legs.index[without][:3])}: a node "
+                "is missing or not eligible, or no open way leads to it. Leave them out."
+            )
+        time = time + sum(coef[name] * end_distances[name] for name in ends)
+        return sums.assign(**end_distances), _score(observed, time, weight)
+
+    def model(coef: pd.Series, p: Iterable[float]) -> FitResult:
+        table = {
+            "model": "edge_weights",
+            "profile": None,
+            "term": [*names, "min_speed_kph", "max_speed_kph"],
+            "kind": np.repeat(_EDGE_KINDS, [1, len(multipliers), len(additives), len(ends), 2]),
+            "coef": [*coef, min_speed_kph, max_speed_kph],
+            "p": [*p, np.nan, np.nan],
+        }
+        return FitResult.from_coefficients(pd.DataFrame(table))
+
+    # Each set of coefficients that the legs are routed with: how well it fits, and its values
+    sets = {}
+    coef = pd.Series({baseline: 1.0}).reindex(names, fill_value=0.0)
+    _, score = route(base, coef)
+    sets["baseline"] = [*score, *coef]
+    coef = pd.Series(start).reindex(names, fill_value=0.0)
+    sums, score = route(model(coef, p=[np.nan] * len(names)).apply(net), coef)
+    sets["start"] = [*score, *coef]
+
+    fits = {}
+    r2_before = -np.inf
+    for n in range(1, iterations + 1):
+        # The coefficients that fit best along the routes of the set before
+        _check_determined(sums)
+        fitted = WLS(observed, sums, weights=weight).fit()
+        fits[f"fit {n}"] = model(fitted.params, fitted.pvalues)
+        # The routes that they lead to, and how well they fit on these
+        sums, score = route(fits[f"fit {n}"].apply(net), fitted.params)
+        sets[f"fit {n}"] = [*score, *fitted.params]
+        if r2_tolerance is not None and score.r2 < r2_before + r2_tolerance:
+            break
+        r2_before = score.r2
+
+    diagnostics = pd.DataFrame.from_dict(sets, orient="index", columns=[*_Scores._fields, *names])
+    # The one with the highest R², which is not defined if all legs take equally long
+    best = diagnostics.loc[[*fits], "rmse"].idxmin()
+    diagnostics["returned"] = diagnostics.index == best
+    return FitResult(fits[best].coefficients, diagnostics)
+
+
+class _Scores(NamedTuple):
+    """How well predicted times fit observed ones."""
+
+    r2: float
+    rmse: float
+    bias: float
+
+
+def _score(observed: np.ndarray, predicted: np.ndarray, weight: np.ndarray) -> _Scores:
+    """The scores of all legs together, each counting with its weight."""
+    squared_errors = weight @ (predicted - observed) ** 2
+    mean = np.average(observed, weights=weight)
+    return _Scores(
+        r2=1 - squared_errors / (weight @ (observed - mean) ** 2),
+        rmse=np.sqrt(squared_errors / weight.sum()),
+        bias=weight @ predicted / (weight @ observed),
+    )
+
+
+def _check_determined(sums: pd.DataFrame) -> None:
+    """Raises if the sums of the terms, a row per leg, leave some coefficients open: where a term is
+    0 for every leg, or a mix of others, many coefficients give the legs the same times."""
+    values = sums.to_numpy(float)
+    norm = np.linalg.norm(values, axis=0)
+    _, singular, mixes = np.linalg.svd(values / np.where(norm > 0, norm, 1), full_matrices=False)
+    # 0 but for the rounding of the sums to float32, which hides such a mix from statsmodels
+    is_open = singular < len(norm) * np.finfo(np.float32).eps
+    if is_open.any():
+        terms = sums.columns[(np.abs(mixes[is_open]) > 1e-3).any(axis=0)]
+        raise DataError(
+            f"The legs do not determine the coefficients of `{'`, `'.join(terms)}`: along their "
+            "routes, such a term is always 0 or a mix of the others. Leave one out."
+        )
+
+
+def _edge_terms(
+    net: Network, base: np.ndarray, multipliers: Iterable[str], additives: Iterable[str]
+) -> Iterator[np.ndarray]:
+    """What the coefficients of a model of edge times multiply, an array per term with a value per
+    edge: the baseline, then the baseline times each multiplier, then each additive. Times the
+    coefficients and added up, they are the times in `FitResult.apply`; `edge_weights` fits the
+    coefficients to their sums along the routes. `base` has the values of the baseline. A closed
+    edge, where it is `inf`, counts as 0 here, so the caller closes it."""
+    base = np.where(np.isinf(base), 0, base)
+    yield base
+    for name in multipliers:
+        yield base * _edge_feature(net, name)
+    for name in additives:
+        yield _edge_feature(net, name)
 
 
 def _edge_feature(net: Network, name: str) -> np.ndarray:

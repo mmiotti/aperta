@@ -13,7 +13,7 @@ from scipy.stats import chisquare
 
 import aperta as ap
 from aperta import RouteFeature
-from aperta.calibration import apply_edge_durations
+from aperta.calibration import apply_edge_durations, calibrate_edge_weights, edge_weights
 from aperta.costs import door_to_door
 from aperta.flows import edge_volumes, move_destinations, sample_destinations
 from aperta.network_processing import aggregate_nodes_to_edges, get_nested_edge_betweenness
@@ -29,7 +29,17 @@ from aperta.routing import (
     tiered_path_costs,
 )
 from aperta.traffic_flows import _bin_adjusted_scores
-from tests.towns import NAN, by_pair, edge_ids, layer, random_town, town_homes, town_trips
+from tests.towns import (
+    NAN,
+    TRUTH,
+    by_pair,
+    edge_ids,
+    layer,
+    random_town,
+    town_homes,
+    town_legs,
+    town_trips,
+)
 
 
 def old_by_pair(pairs, values):
@@ -234,6 +244,50 @@ class EdgeTimeTests(unittest.TestCase):
         for limit in (12, 50):
             limited = np.isclose(speed, limit, rtol=1e-12, atol=0)
             self.assertTrue(20 < limited.sum() < len(speed) / 2)
+
+
+class EdgeWeightFitTests(unittest.TestCase):
+    """`calibration.edge_weights` against `calibrate_edge_weights`, on 600 legs in a town."""
+
+    def test_the_set_that_0_4_returns_is_among_the_fits(self):
+        net, legs = town_legs(13)
+        net = net.with_edge_columns(speed_kph=net.edges["length"] / net.edges["time"] * 3.6)
+        graph = net.to_networkx()
+        closed = [e for e in graph.edges(keys=True, data="time") if np.isinf(e[3])]
+        graph.remove_edges_from(closed)
+        open_nodes = ap.network.eligible_nodes(net, edge_weight="time")
+        speeds = {"min_speed_kph": 2, "max_speed_kph": 150}  # wider than those of the baseline
+        new = edge_weights(
+            net,
+            legs,
+            baseline="time",
+            multiplier_features=["stress"],
+            additive_features=["signal"],
+            start={"stress": 0.1, "signal": 30.0},
+            iterations=4,
+            r2_tolerance=None,
+            **speeds,
+        )
+        fits = new.diagnostics[[*TRUTH]].filter(like="fit", axis=0)
+        returned = []
+        for n in (1, 2, 3):
+            old = calibrate_edge_weights(
+                graph,
+                legs,
+                multiplier_features={"stress": 0.1},
+                additive_route_features={"signal": 30.0},
+                additive_endpoint_features={"snap_dist": 0.0},
+                n_iterations=n,
+                r2_tolerance=-np.inf,
+                max_dist_to_line_ratio=0,
+                eligible_node_ids=net.nodes.index[open_nodes],
+                **speeds,
+            )
+            # Rounded by 0.4, and with the terms in the same order
+            same = np.isclose(fits, old.coefficients["coef"], rtol=0, atol=6e-4).all(axis=1)
+            returned.append(list(fits.index[same]))
+        # It makes one fit more than it is asked for, and returns that one
+        self.assertEqual(returned, [["fit 2"], ["fit 3"], ["fit 4"]])
 
 
 class DoorToDoorTests(unittest.TestCase):

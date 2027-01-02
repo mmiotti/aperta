@@ -92,6 +92,20 @@ changes may occur in 0.x releases.
   model. It differs from 0.4's `apply_edge_durations` in two cases: an edge that is closed (`inf`)
   stays closed, where 0.4 opened it at the lowest speed, and a column that is not there or has gaps
   raises, where 0.4 counted it as 0.
+- `calibration.edge_weights`: fits the time on each edge of a `Network` to the measured times of
+  legs, by routing the legs and fitting the coefficients in turns. It returns a `FitResult`, whose
+  `diagnostics` list every set of coefficients on the way with its scores. Legs come with the nodes
+  of their ends, from `snap.to_nodes`, and none are left out. It differs from 0.4's
+  `calibrate_edge_weights`:
+  - It returns the best fit among those it has routed the legs with. 0.4 returned a fit that it had
+    not tried, together with the scores and the edge times of the one before.
+  - The score of the baseline belongs to the fastest routes on the baseline. 0.4 added up the
+    baseline along the routes of the fitted model.
+  - A fit is scored with its own coefficient at each end of a leg, where 0.4 took the mean of the
+    two, and with the weights of the legs, which 0.4 used in the fit only.
+  - It raises if the legs do not determine a coefficient, as of a term that is 0 along all routes
+    or a multiple of another. 0.4 returned one of the many sets that fit equally well.
+  - It cannot fit a constant, and gives no scores by distance.
 - `import aperta as ap` alone now gives access to `ap.Network`, `ap.ODTable`, `ap.RouteFeature`,
   `ap.RouteSet`, `ap.FitResult`, the modules `ap.network`, `ap.snap`, `ap.prep`, `ap.od`,
   `ap.routing`, `ap.costs`, `ap.calibration` and `ap.flows`, and the exceptions in `ap.errors`.
